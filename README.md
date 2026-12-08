@@ -1,6 +1,6 @@
 # OPV Modem
 
-**Opulent Voice Protocol** — a digital voice protocol for amateur radio.
+**Opulent Voice Protocol** is a digital voice protocol for amateur radio.
 
 Self-contained C++ implementations of the OPV modulator and demodulator. The
 same DSP runs three ways, all sharing the *exact* over-the-air format:
@@ -8,17 +8,17 @@ same DSP runs three ways, all sharing the *exact* over-the-air format:
 1. **Standalone programs on PlutoSDR/LibreSDR** (the original and primary use) —
    build with `make`, run `opv-mod` / `opv-demod` / `opv-modem`. See
    [Quick Start](#quick-start).
-2. **As a header-only library / git submodule** — the receive DSP lives in one
+2. **As a header-only library / git submodule** where the receive DSP lives in one
    header, `src/opv_demod.hpp`, so another C++ design can embed it. See
    [Using OPV as a Library](#using-opv-as-a-library-header-only).
-3. **Channelized, on the Haifuraiya satellite payload** — many demodulator
+3. **Channelized, on the Haifuraiya satellite payload** so that many demodulator
    instances run across the channelizer's per-channel outputs at the native
    channel rate, on the ZCU102 A53 cores under dogu. See
    [Running it in Haifuraiya (dogu)](#running-it-in-haifuraiya-dogu).
 
 If you are bringing this to **another system or protocol**, the section
 [Adapting to other waveforms](#adapting-to-other-waveforms-the-levers) lays out
-the three layers you change — waveform, framing, FEC — and what you keep.
+the three layers you change, which are waveform, framing, FEC, and what you keep.
 
 ---
 
@@ -76,7 +76,7 @@ make test-coherent                  # coherent loopback self-test
 
 ## Programs
 
-### opv-pluto.sh — PlutoSDR Transceiver
+### opv-pluto.sh PlutoSDR Transceiver
 
 Full-duplex transceiver for use with Interlocutor (one script, like Dialogus).
 
@@ -98,7 +98,7 @@ Full-duplex transceiver for use with Interlocutor (one script, like Dialogus).
 
 Interlocutor config: TX port = 57372, RX port = 57373.
 
-### opv-modem — Modem Server
+### opv-modem Modem Server
 
 UDP server for Interlocutor (used internally by opv-pluto.sh).
 
@@ -108,7 +108,7 @@ UDP server for Interlocutor (used internally by opv-pluto.sh).
 -R   RX:       stdin (from radio) → demod → UDP
 ```
 
-### opv-mod — Modulator
+### opv-mod Modulator
 
 ```
 Usage: bin/opv-mod -S CALLSIGN -B FRAMES [-P] [-t TOKEN] [-c] [-v]
@@ -119,7 +119,7 @@ Usage: bin/opv-mod -S CALLSIGN -B FRAMES [-P] [-t TOKEN] [-c] [-v]
 Output: 16-bit I/Q (little-endian, interleaved) to stdout, at 2.168 Msps.
 ```
 
-### opv-demod — Demodulator
+### opv-demod Demodulator
 
 ```
 Usage: bin/opv-demod [options] < input.iq
@@ -137,13 +137,13 @@ Input: 16-bit I/Q (little-endian, interleaved) from stdin.
 
 Without `-R`, the coherent path processes at the native 2.168 Msps (40 sps,
 fixed integer windows). With `-R <rate>` it sets the nominal samples/symbol to
-`rate / 54200` and runs the fractional-timing front-end — this is how a single
+`rate / 54200` and runs the fractional-timing front-end. This is how a single
 demod handles whatever rate the radio actually delivers (e.g. a channelizer's
 ~11.53 sps) without resampling the receive path.
 
-### opv-resample — Fractional-rate I/Q resampler
+### opv-resample is a Fractional-rate I/Q Resampler
 
-A standalone Unix pipe filter (its own program — not part of the modulator).
+A standalone Unix pipe filter (its own program and not part of the modulator).
 opv-mod is unchanged; you insert opv-resample between stages when you need a
 different sample rate.
 
@@ -166,17 +166,17 @@ rate before subtraction).
 Coherent detection (the `-c` flag) uses a decision-switched Costas loop feeding
 the Massey optimum 2T detector, with soft-differential decode. Measured through
 the real rate-1/2 K=7 Viterbi/FEC in batch A/B testing, it gives roughly **6 dB**
-over non-coherent — two stacked ~3 dB wins, coherent-vs-non-coherent and
+over non-coherent because of two stacked ~3 dB wins, coherent-vs-non-coherent and
 antipodal-(2T)-vs-orthogonal-(per-symbol). The earlier "≈3 dB, masked in
-loopback" note described a since-replaced simple per-symbol detector; the 2T
+loopback" note described a since-replaced simple per-symbol detector. The 2T
 detector's gain is real and shows in batch comparison at the operating SNR.
 
-Two honest caveats:
+Two things:
 
 - **Batch vs live.** The `-c` coherent path is currently a *batch* (whole-capture)
   decode, including `-R` channelized operation. The *streaming* path (`-s`) is
-  non-coherent today. Live coherent — running the coherent front-end causally
-  inside `ChannelReceiver` — is in progress; the front-end is now causal-ready
+  non-coherent today. Live coherent, which means running the coherent front-end causally
+  inside `ChannelReceiver`, is in progress. The front-end is now causal-ready
   (forward timing loop, forward Costas, resolve-once parity/polarity), which was
   the blocker. The intent is for coherent to become the default and non-coherent
   to be retired once live coherent is proven on the bench.
@@ -201,36 +201,36 @@ no `-R`).
 ## Adapting to other waveforms (the levers)
 
 The receive chain is deliberately split so the **demodulator is protocol-agnostic
-and reusable**. It contains no sync word and no frame knowledge — it turns samples
+and reusable**. It contains no sync word and no frame knowledge. It turns samples
 into soft symbols, emitting *both* differential-parity interpretations. Everything
 protocol-specific lives downstream. To retarget another system you change one or
 more of three layers and keep the rest:
 
-**1. Waveform layer** — `SYMBOL_RATE`, `FREQ_DEV` (h = 0.5 MSK), and the running
+**1. Waveform layer** `SYMBOL_RATE`, `FREQ_DEV` (h = 0.5 MSK), and the running
 sample rate. The rate is not baked in: `CoherentMSKDemodulator::set_nominal_sps()`
 (or `-R` on the program) lets one demod run at any samples/symbol, integer or not,
 via fractional timing. Change these for a different baud or deviation.
 
-**2. Framing layer** — `SYNC_WORD`, `SYNC_BITS`, `FRAME_SYMBOLS`, and
+**2. Framing layer** `SYNC_WORD`, `SYNC_BITS`, `FRAME_SYMBOLS`, and
 `SyncTracker`. This is where sync detection and the four-fold parity/polarity
 resolution live (`SyncTracker::resolve()`), entirely outside the demod. Swap the
 sync correlator for a different preamble/framing and the demod is untouched.
 
-**3. FEC layer** — the convolutional code, interleaver, and randomizer in
+**3. FEC layer** the convolutional code, interleaver, and randomizer in
 `FrameDecoder` (and the matching encoder in `opv-mod`). Swap these for a different
 code and keep the demod and sync layers.
 
 The boundary is enforced by the data flow: `demod → (dec0, dec1) →
 SyncTracker::resolve → SyncTracker → FrameDecoder`. The demod never references the
-sync word; the sync correlator owns the protocol.
+sync word. The sync correlator owns the protocol.
 
 ---
 
 ## Using OPV as a Library (header-only)
 
-The receive DSP — demodulators, symbol-lock detector, sync tracker, Viterbi, and
-frame decoder — is a single header, `src/opv_demod.hpp`. Header-only: include one
-file, nothing to link.
+The receive DSP consists of demodulators, symbol-lock detector, sync tracker, Viterbi, and
+frame decoder. This is a single header, `src/opv_demod.hpp`. Header-only: include one
+file, nothing to link, presto bingo.
 
 ```bash
 git submodule add https://github.com/OpenResearchInstitute/opv-cxx-demod.git extern/opv
@@ -240,7 +240,7 @@ git submodule add https://github.com/OpenResearchInstitute/opv-cxx-demod.git ext
 #include "opv_demod.hpp"
 ```
 
-### The classes you drive
+### The Classes
 
 | Class | Role | Key methods |
 |-------|------|-------------|
@@ -269,9 +269,9 @@ A minimal non-coherent example is in
 
 ## Running it in Haifuraiya (dogu)
 
-Haifuraiya's receiver is a 64-channel polyphase channelizer on a ZCU102. Each
-channel can carry an Opulent Voice signal, and each needs its own demod+decode at
-the **per-channel rate** — about **625 ksps**, i.e. ~11.53 samples/symbol (54200
+Haifuraiya's receiver is a 64-channel polyphase channelizer prototyped on a ZCU102. 
+Each channel can carry an Opulent Voice signal, and each needs its own demod+decode at
+the **per-channel rate** at **625 ksps**, i.e. ~11.53 samples/symbol (54200
 baud does not divide the radio's 2.168 Msps cleanly, which is why the demod runs
 fractional timing rather than resampling the receive path). One demod instance per
 channel; up to 64 in parallel across the four A53 cores.
@@ -294,8 +294,8 @@ demod.set_nominal_sps(625000.0 / 54200.0);   // ~11.53 — the only rate lever
 ```
 
 opv-cxx-demod is dependency-light (libstdc++/libm/libc; complex baseband in, soft
-symbols out — no Xilinx/ADI deps), so it drops into the dogu build the way dogu's
-own artifacts do.
+symbols out with no Xilinx/ADI deps), so it drops into the dogu build the way dogu's
+own other various artifacts do.
 
 **dogu side (the radio).** dogu brings the channelizer up and exposes the DMA
 path from the ADRV9002:
@@ -359,5 +359,5 @@ CERN Open Hardware License — Strongly Reciprocal (CERN-OHL-S-2.0)
 
 ## Credits
 
-Open Research Institute, Inc. — https://openresearch.institute
+Open Research Institute, Inc. https://openresearch.institute
 Developed as part of the Phase 4 Ground project for amateur radio digital communications.
