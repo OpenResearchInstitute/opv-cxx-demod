@@ -115,14 +115,22 @@ carrier for as long as the script runs, and stations near each other see those
 carriers in their receive channel. `--carrier-always-on` gives the old
 behaviour.
 
-**Lead silence.** A short silence is sent ahead of each preamble so that the
-radio always has samples in hand. Without it, a transmission has a break
-where real frames give way to dummy frames and a receiver loses two frames at
-each break. It is not a longer preamble; the preamble is still one frame. On
-a Raspberry Pi 4, 40 ms was not enough and 80 ms was; the default is 100. A
-faster computer may need less. The amount needed also depends on what else
-the computer is doing: a station whose processor was saturated by another
-program at the moment it began to transmit still showed breaks at 100 ms.
+**Frame timing and lead silence.** During a transmission the modem sends
+exactly one frame in every 40 ms slot: a real frame if one has arrived from
+Interlocutor, a dummy frame if not. Real frames wait for their slot's decision
+time, which is 20 ms after the frame is expected, so a frame can be up to
+20 ms early or late. This is the scheme Dialogus uses. It keeps the radio
+supplied without a break where real frames give way to dummy frames; a break
+of even 1 ms costs a receiver two frames.
+
+A short silence is also sent ahead of each preamble so that the modem stays a
+little ahead of the radio. It is not a longer preamble; the preamble is still
+one frame. The default is 100 ms, which gave no breaks in two four-station
+runs on Raspberry Pi 4 stations. Silence beyond what the path to the radio
+accepts at once only adds delay. With `-v`, `opv-modem` prints a `FEED:` line
+at the end of each transmission giving the lowest margin it had (the samples
+written so far, less the time since the first write); a figure at or below
+zero means the radio ran out.
 
 On a Raspberry Pi 4 the station itself (receiver, modem, sample transfer and
 Interlocutor) uses about one of the four cores while transmitting, and the

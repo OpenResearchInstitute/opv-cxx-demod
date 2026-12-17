@@ -15,6 +15,8 @@
  *   - Dummy frames (all-zero payload) to fill gaps and keep carrier alive
  *   - Postamble (Barker-11 pattern) after hang timer expires
  *   - Clean session start/end with continuous IQ output throughout
+ *   - One frame per 40 ms slot: real frames wait for the slot's decision
+ *     time, and a slot with no real frame gets a dummy frame at once
  * 
  * Usage:
  *   opv-modem [OPTIONS]
@@ -44,6 +46,7 @@
 #include <iostream>
 #include <iomanip>
 #include <cstdint>
+#include <deque>
 #include <cstring>
 #include <cmath>
 #include <array>
@@ -96,14 +99,25 @@ constexpr int    HANG_TIMER_FRAMES_DEFAULT = 25; // dummy frames before postambl
 constexpr int    PREAMBLE_FRAMES_DEFAULT = 1;    // preamble frame periods (40ms each)
 constexpr int    FRAME_PERIOD_US = 40000;     // 40ms per frame
 constexpr int    IDLE_POLL_TIMEOUT_MS = 100;  // poll timeout when idle
+
+// Frame timeline (the same scheme as Dialogus, tx_timeline.c): during a
+// transmission exactly one frame goes to the radio in every 40 ms slot. At
+// each slot's decision time the modem sends a real frame if one has arrived,
+// and a dummy frame if not. The first decision time is this long after the
+// first frame arrived, which puts each later decision time in the middle of
+// the interval between expected arrivals, so a frame may be up to 20 ms early
+// or late without a dummy being sent in its place.
+constexpr int    DECISION_OFFSET_US = 20000;
 constexpr int    KEY_DOWN_DELAY_MS_DEFAULT = 200;  // samples still in the pipeline after a session ends
-// Silence sent ahead of each transmission in TX mode. Measured on a Raspberry
-// Pi 4 with a PlutoSDR (17 Dec 2026): 40 ms leaves the first two dummy frames
-// damaged on every transmission, 80 ms and 120 ms are clean. On that station
-// opv-modem used about 0.3 of one core while transmitting, roughly 12 ms of
-// processor time per 40 ms frame; the rest of the delay being covered is in
-// the path to the radio and has not been measured. 100 ms is not enough if
-// another program saturates the processor at the moment of transmission.
+// Silence sent ahead of each transmission in TX mode, so that the modem stays
+// a little ahead of the radio. Measured on Raspberry Pi 4 stations with a
+// PlutoSDR (17 Dec 2026), with the frame timeline above: at 100 ms, two
+// four-station runs of 11 transmissions each had no gaps; at 200 ms the lowest
+// margin was 26 to 35 ms; at 60 ms it was 6 to 11 ms, at the point where the
+// silence gives way to the preamble (two transmissions each). Silence
+// beyond what the path to the radio will accept at once only adds delay (a
+// 200 ms silence took about 140 ms to hand over). On those stations opv-modem
+// used about 0.3 of one core while transmitting, roughly 12 ms per frame.
 constexpr int    LEAD_SILENCE_MS_DEFAULT = 100;
 
 // =============================================================================
@@ -411,9 +425,9 @@ struct TxSession {
         session_real_frames = 0;
         session_dummy_frames = 0;
         session_start_us = now_us;
-        // First real frame was just emitted (preceded by preamble).
-        // Next frame slot is 40ms from now.
-        next_deadline_us = now_us + FRAME_PERIOD_US;
+        // now_us is when the first real frame arrived. It is waiting to be
+        // sent; the first decision time is DECISION_OFFSET_US later.
+        next_deadline_us = now_us + DECISION_OFFSET_US;
     }
 
     void real_frame_sent(const frame_t& frame) {
@@ -660,15 +674,79 @@ bool run_keying_command(const std::string& command, const char* what, bool verbo
     return succeeded;
 }
 
+// -----------------------------------------------------------------------------
+// Feed monitor (a measurement, printed with -v at the end of each transmission)
+// -----------------------------------------------------------------------------
+// The radio uses samples at a fixed rate from the moment it is given the first
+// one. This keeps count of how far ahead of the radio the modem is: the
+// duration of the samples written so far, less the time that has passed since
+// the first write. Just before each write that figure is at its lowest, and if
+// it reaches zero the radio has run out and the signal has a gap.
+//
+// It also reports the longest write. The write of the lead silence waits for
+// as long as the silence exceeds what the path to the radio will hold.
+//
+// The cost is two clock readings per write (25 writes a second).
+struct FeedMonitor {
+    bool    running = false;
+    int64_t first_write_us = 0;      // when this transmission's first samples were written
+    int64_t samples_written = 0;
+    int64_t lowest_in_hand_us = 0;   // lowest "samples in hand" seen just before a write
+    int64_t lowest_at_us = 0;        // how far into the transmission that was
+    int64_t longest_write_us = 0;
+    int     writes = 0;
+
+    static constexpr int64_t SAMPLES_PER_SECOND = 2168000;
+
+    void before_write(int64_t now_us) {
+        if (!running) {
+            running = true;
+            first_write_us = now_us;
+            samples_written = 0;
+            longest_write_us = 0;
+            writes = 0;
+            lowest_in_hand_us = INT64_MAX;
+            return;                  // nothing is in hand before the first write
+        }
+        int64_t elapsed_us = now_us - first_write_us;
+        int64_t in_hand_us = samples_written * 1000000 / SAMPLES_PER_SECOND - elapsed_us;
+        if (in_hand_us < lowest_in_hand_us) {
+            lowest_in_hand_us = in_hand_us;
+            lowest_at_us = elapsed_us;
+        }
+    }
+
+    void after_write(int64_t started_us, int64_t now_us, size_t samples) {
+        int64_t took_us = now_us - started_us;
+        if (took_us > longest_write_us) longest_write_us = took_us;
+        writes++;
+        samples_written += (int64_t)samples;
+    }
+
+    void report_and_reset() {
+        if (running && writes > 1) {
+            std::cerr << "FEED: samples in hand fell to " << lowest_in_hand_us / 1000
+                      << " ms at " << lowest_at_us / 1000 << " ms after the first write; "
+                      << "longest write " << longest_write_us / 1000 << " ms\n";
+        }
+        running = false;
+    }
+};
+
+static FeedMonitor g_feed_monitor;
+
 void output_iq(const std::vector<IQSample>& iq, const IQOutputContext& ctx) {
     if (ctx.iq_out.is_open()) {
         ctx.iq_out.write(reinterpret_cast<const char*>(iq.data()),
                          iq.size() * sizeof(IQSample));
     }
     if (ctx.tx_mode) {
+        int64_t started_us = get_time_us();
+        g_feed_monitor.before_write(started_us);
         std::cout.write(reinterpret_cast<const char*>(iq.data()),
                         iq.size() * sizeof(IQSample));
         std::cout.flush();
+        g_feed_monitor.after_write(started_us, get_time_us(), iq.size());
     }
     if (ctx.loopback && ctx.demod) {
         ctx.demod->write_iq(iq);
@@ -1111,6 +1189,9 @@ int main(int argc, char* argv[]) {
     // IQ output context (shared by preamble, real, dummy, and postamble)
     IQOutputContext iq_ctx{tx_mode, iq_out, demod.get(), loopback};
     
+    // Real frames that have arrived and are waiting for their decision time
+    std::deque<frame_t> pending_frames;
+    
     // Transmitter keying (see run_keying_command). The transmitter is keyed
     // for the length of a session plus key_down_delay_ms, and silent otherwise.
     const bool keying_enabled = tx_mode && !key_up_command.empty() && !key_down_command.empty();
@@ -1184,6 +1265,7 @@ int main(int argc, char* argv[]) {
                 
                 // --- Session start: emit preamble before first frame ---
                 if (session.is_idle()) {
+                    int64_t arrived_us = now;   // the timeline is set from the arrival time
                     if (verbose) {
                         std::cerr << "SESSION: Starting transmission for " << station_id << "\n";
                     }
@@ -1198,13 +1280,11 @@ int main(int argc, char* argv[]) {
                     }
                     
                     // Lead silence: give the radio some samples in hand before
-                    // the transmission proper. Without it the radio has used up
-                    // everything it was given at the moment the first dummy
-                    // frame is produced (a dummy is only produced one frame
-                    // period after a real frame failed to arrive), so the
-                    // signal has a gap there and the receiver loses frame
-                    // timing. The silence delays the whole transmission by
-                    // lead_silence_ms and is not part of the preamble.
+                    // the transmission proper, to cover the time it takes to
+                    // build each frame and pass it to the radio. If the radio
+                    // runs out, the signal has a gap and the receiver loses
+                    // frame timing. The silence delays the whole transmission
+                    // by lead_silence_ms and is not part of the preamble.
                     if (tx_mode && lead_silence_ms > 0) {
                         const size_t samples_per_ms = FRAME_SYMBOLS * SAMPLES_PER_SYMBOL / 40;
                         std::vector<IQSample> lead(samples_per_ms * lead_silence_ms, {0, 0});
@@ -1226,28 +1306,12 @@ int main(int argc, char* argv[]) {
                                   << preamble_frames * 40 << "ms)\n";
                     }
                     
-                    session.start(get_time_us());
+                    session.start(arrived_us);
                     total_sessions++;
                 }
                 
-                // --- Modulate and output the real frame ---
-                modulate_and_output(frame, modulator, iq_ctx);
-                session.real_frame_sent(frame);
-                
-                // Advance deadline on a fixed grid aligned to the session start.
-                // Using advance_deadline() (+=40ms) instead of get_time_us()+40ms
-                // keeps the modem's frame clock locked to the same cadence as
-                // Interlocutor's audio hardware callback. Wall-clock-relative
-                // deadlines drift by the modulation time each frame.
-                // If we've fallen behind (e.g., burst after long preamble),
-                // snap forward to avoid a cascade of expired deadlines.
-                session.advance_deadline();
-                {
-                    int64_t now_after = get_time_us();
-                    while (session.next_deadline_us <= now_after) {
-                        session.advance_deadline();
-                    }
-                }
+                // --- Hold the real frame until the next decision time ---
+                pending_frames.push_back(frame);
             }
         }
         
@@ -1256,7 +1320,20 @@ int main(int argc, char* argv[]) {
         // =================================================================
         if (session.deadline_expired(now)) {
             
-            if (!session.have_real_frame) {
+            if (!pending_frames.empty()) {
+                // A real frame is waiting: it takes this slot. If more than
+                // one is waiting (a burst, or the modem was held up writing to
+                // the radio), send them all now, one slot each, so nothing is
+                // dropped and nothing queues up behind.
+                while (!pending_frames.empty()) {
+                    frame_t frame = pending_frames.front();
+                    pending_frames.pop_front();
+                    modulate_and_output(frame, modulator, iq_ctx);
+                    session.real_frame_sent(frame);
+                    session.advance_deadline();
+                }
+            
+            } else if (!session.have_real_frame) {
                 // Edge case: session started but we lost the frame somehow.
                 // This shouldn't happen, but recover gracefully.
                 session.reset();
@@ -1285,6 +1362,12 @@ int main(int argc, char* argv[]) {
                               << session.session_dummy_frames << " dummy + 1 postamble)\n";
                 }
                 
+                if (verbose) {
+                    g_feed_monitor.report_and_reset();
+                } else {
+                    g_feed_monitor.running = false;
+                }
+
                 total_dummy_frames += session.session_dummy_frames;
                 session.reset();
                 
