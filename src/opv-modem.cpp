@@ -99,8 +99,11 @@ constexpr int    IDLE_POLL_TIMEOUT_MS = 100;  // poll timeout when idle
 constexpr int    KEY_DOWN_DELAY_MS_DEFAULT = 200;  // samples still in the pipeline after a session ends
 // Silence sent ahead of each transmission in TX mode. Measured on a Raspberry
 // Pi 4 with a PlutoSDR (17 Dec 2026): 40 ms leaves the first two dummy frames
-// damaged on every transmission, 80 ms and 120 ms are clean. A Pi 4 takes
-// about 23.5 ms to build one 40 ms frame.
+// damaged on every transmission, 80 ms and 120 ms are clean. On that station
+// opv-modem used about 0.3 of one core while transmitting, roughly 12 ms of
+// processor time per 40 ms frame; the rest of the delay being covered is in
+// the path to the radio and has not been measured. 100 ms is not enough if
+// another program saturates the processor at the moment of transmission.
 constexpr int    LEAD_SILENCE_MS_DEFAULT = 100;
 
 // =============================================================================

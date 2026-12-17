@@ -119,9 +119,14 @@ behaviour.
 radio always has samples in hand. Without it, a transmission has a break
 where real frames give way to dummy frames and a receiver loses two frames at
 each break. It is not a longer preamble; the preamble is still one frame. On
-a Raspberry Pi 4, which takes about 23.5 ms to build one 40 ms frame, 40 ms
-was not enough and 80 ms was; the default is 100. A faster computer may need
-less.
+a Raspberry Pi 4, 40 ms was not enough and 80 ms was; the default is 100. A
+faster computer may need less. The amount needed also depends on what else
+the computer is doing: a station whose processor was saturated by another
+program at the moment it began to transmit still showed breaks at 100 ms.
+
+On a Raspberry Pi 4 the station itself (receiver, modem, sample transfer and
+Interlocutor) uses about one of the four cores while transmitting, and the
+receiver alone about 0.4 of a core at rest.
 
 **Sample buffer.** The default is half a frame. Four frames (346880, the
 earlier value) fails on Raspberry Pi 4 stations with "Unable to refill
