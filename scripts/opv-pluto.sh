@@ -50,6 +50,7 @@ PREAMBLE_FRAMES=1                    # Preamble frame periods (each 40ms)
 HANG_FRAMES=25                       # Dummy frames before postamble
 KEY_TRANSMITTER=1                    # 1: transmitter is off between transmissions
 KEY_DOWN_DELAY_MS=200                # Wait after a transmission before switching off
+LEAD_SILENCE_MS=100                  # Silence sent ahead of each transmission (40 is too little on a Pi 4)
 VERBOSE=0
 
 OPV_MODEM="$REPO_ROOT/bin/opv-modem"
@@ -94,6 +95,8 @@ Session Options:
 Transmitter Options:
   --key-down-delay MS    Wait after a transmission before switching the
                          transmitter off (default: $KEY_DOWN_DELAY_MS)
+  --lead-silence MS      Silence sent ahead of each transmission so the radio
+                         always has samples in hand (default: $LEAD_SILENCE_MS)
   --carrier-always-on    Leave the transmitter on between transmissions
                          (the PlutoSDR then radiates a carrier whenever
                          this script is running)
@@ -172,6 +175,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --key-down-delay)
             KEY_DOWN_DELAY_MS="$2"
+            shift 2
+            ;;
+        --lead-silence)
+            LEAD_SILENCE_MS="$2"
             shift 2
             ;;
         --carrier-always-on)
@@ -367,6 +374,7 @@ if [[ $KEY_TRANSMITTER -eq 1 ]]; then
 else
     echo "  Transmitter: ALWAYS ON (carrier radiated between transmissions)"
 fi
+echo "  Lead silence: ${LEAD_SILENCE_MS} ms"
 echo ""
 echo "  Interlocutor TX → UDP:$TX_PORT → Pluto TX"
 echo "  Pluto RX → UDP:$RX_PORT → Interlocutor RX"
@@ -387,7 +395,7 @@ IIO_TX_PID=$!
 # Start opv-modem TX mode writing to FIFO
 # IMPORTANT: stderr must NOT go into the FIFO — text bytes corrupt IQ alignment
 # The options are an array because the keying commands contain spaces.
-MODEM_TX_OPTS=(-t -P "$PREAMBLE_FRAMES" -n "$HANG_FRAMES" -p "$TX_PORT")
+MODEM_TX_OPTS=(-t -P "$PREAMBLE_FRAMES" -n "$HANG_FRAMES" -p "$TX_PORT" -L "$LEAD_SILENCE_MS")
 if [[ $KEY_TRANSMITTER -eq 1 ]]; then
     MODEM_TX_OPTS+=(-K "$TX_ON_CMD" -U "$TX_OFF_CMD" -D "$KEY_DOWN_DELAY_MS")
 fi

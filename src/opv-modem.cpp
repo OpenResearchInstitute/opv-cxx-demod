@@ -97,6 +97,11 @@ constexpr int    PREAMBLE_FRAMES_DEFAULT = 1;    // preamble frame periods (40ms
 constexpr int    FRAME_PERIOD_US = 40000;     // 40ms per frame
 constexpr int    IDLE_POLL_TIMEOUT_MS = 100;  // poll timeout when idle
 constexpr int    KEY_DOWN_DELAY_MS_DEFAULT = 200;  // samples still in the pipeline after a session ends
+// Silence sent ahead of each transmission in TX mode. Measured on a Raspberry
+// Pi 4 with a PlutoSDR (17 Dec 2026): 40 ms leaves the first two dummy frames
+// damaged on every transmission, 80 ms and 120 ms are clean. A Pi 4 takes
+// about 23.5 ms to build one 40 ms frame.
+constexpr int    LEAD_SILENCE_MS_DEFAULT = 100;
 
 // =============================================================================
 // TYPES
@@ -754,6 +759,8 @@ void usage(const char* prog) {
     std::cerr << "  -K CMD      TX mode: command that switches the transmitter on (key up)\n";
     std::cerr << "  -U CMD      TX mode: command that switches the transmitter off (key down)\n";
     std::cerr << "  -D MS       Wait after the last samples before keying down (default: 200)\n";
+    std::cerr << "  -L MS       TX mode: silence sent ahead of each transmission so the radio\n";
+    std::cerr << "              always has samples in hand (default: 100)\n";
     std::cerr << "  -v          Verbose\n";
     std::cerr << "  -q          Quiet\n";
     std::cerr << "  -h          Help\n";
@@ -784,9 +791,10 @@ int main(int argc, char* argv[]) {
     std::string key_up_command;      // empty: transmitter is left alone
     std::string key_down_command;    // empty: transmitter is left alone
     int key_down_delay_ms = KEY_DOWN_DELAY_MS_DEFAULT;
+    int lead_silence_ms = LEAD_SILENCE_MS_DEFAULT;
     
     int opt;
-    while ((opt = getopt(argc, argv, "p:r:ltRc:d:o:n:P:K:U:D:vqh")) != -1) {
+    while ((opt = getopt(argc, argv, "p:r:ltRc:d:o:n:P:K:U:D:L:vqh")) != -1) {
         switch (opt) {
             case 'p': port = std::atoi(optarg); break;
             case 'r': response_port = std::atoi(optarg); break;
@@ -801,6 +809,7 @@ int main(int argc, char* argv[]) {
             case 'K': key_up_command = optarg; break;
             case 'U': key_down_command = optarg; break;
             case 'D': key_down_delay_ms = std::atoi(optarg); break;
+            case 'L': lead_silence_ms = std::atoi(optarg); break;
             case 'v': verbose = true; break;
             case 'q': quiet = true; break;
             default: usage(argv[0]);
@@ -1183,6 +1192,20 @@ int main(int argc, char* argv[]) {
                     if (keying_enabled && !transmitter_keyed) {
                         run_keying_command(key_up_command, "key up", verbose);
                         transmitter_keyed = true;
+                    }
+                    
+                    // Lead silence: give the radio some samples in hand before
+                    // the transmission proper. Without it the radio has used up
+                    // everything it was given at the moment the first dummy
+                    // frame is produced (a dummy is only produced one frame
+                    // period after a real frame failed to arrive), so the
+                    // signal has a gap there and the receiver loses frame
+                    // timing. The silence delays the whole transmission by
+                    // lead_silence_ms and is not part of the preamble.
+                    if (tx_mode && lead_silence_ms > 0) {
+                        const size_t samples_per_ms = FRAME_SYMBOLS * SAMPLES_PER_SYMBOL / 40;
+                        std::vector<IQSample> lead(samples_per_ms * lead_silence_ms, {0, 0});
+                        output_iq(lead, iq_ctx);
                     }
                     
                     // Emit preamble: raw 1100 pattern, no sync word or FEC
