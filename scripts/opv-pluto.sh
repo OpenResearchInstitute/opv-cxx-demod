@@ -36,7 +36,14 @@ RX_FREQ=435000000
 SAMPLE_RATE=2168000
 TX_GAIN=-20
 RX_GAIN=40
-BUFFER_SIZE=346880
+# Samples per transfer to and from the PlutoSDR. 43360 is half of one 40 ms
+# frame. On Raspberry Pi 4 stations (three tested, PlutoSDR Rev.B and Rev.C,
+# libiio 0.26) the earlier value of 346880 (four frames) delivered a fraction
+# of real time and then failed with "Unable to refill buffer: Broken pipe",
+# which silently killed the receive half of this script. 86720, 43360, 32768
+# and 21680 all passed a 10 second read test. Why the large value fails is
+# not known.
+BUFFER_SIZE=43360
 TX_PORT=57372                        # Listen for frames from Interlocutor
 RX_PORT=57373                        # Send decoded frames to Interlocutor
 PREAMBLE_FRAMES=1                    # Preamble frame periods (each 40ms)
@@ -71,6 +78,8 @@ Radio Options:
   --tx-gain DB           TX gain in dB (default: $TX_GAIN)
   --rx-gain DB           RX gain in dB (default: $RX_GAIN)
   -u, --uri URI          PlutoSDR URI (default: $PLUTO_URI)
+  --buffer-size SAMPLES  Samples per transfer to and from the PlutoSDR
+                         (default: $BUFFER_SIZE, half a frame)
 
 Network Options:
   --tx-port PORT         UDP port to receive from Interlocutor (default: $TX_PORT)
@@ -146,6 +155,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         -u|--uri)
             PLUTO_URI="$2"
+            shift 2
+            ;;
+        --buffer-size)
+            BUFFER_SIZE="$2"
             shift 2
             ;;
         -v|--verbose)
