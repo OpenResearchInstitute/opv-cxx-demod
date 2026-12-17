@@ -865,7 +865,11 @@ int main(int argc, char* argv[]) {
             close(pipe_to_demod[0]);
             close(pipe_from_demod[1]);
             
-            execlp(demod_path.c_str(), demod_path.c_str(), "-s", "-c", "-r", nullptr);  // -c: coherent receive (default)
+            // Streaming receive is non-coherent. Streaming coherent ("-s", "-c")
+            // decoded no frames at all from a real off-air signal (0 of about
+            // 149 on a recording that "-s" alone decodes), so it is not used
+            // here until live coherent is proven on the air.
+            execlp(demod_path.c_str(), demod_path.c_str(), "-s", "-r", nullptr);
             std::cerr << "Error executing " << demod_path << "\n";
             _exit(1);
         }
