@@ -81,11 +81,14 @@ make test-coherent                  # coherent loopback self-test
 Full-duplex transceiver for use with Interlocutor (one script, like Dialogus).
 
 ```bash
-./opv-pluto.sh                              # 435 MHz simplex (default)
-./opv-pluto.sh -f 905050000                 # 905.05 MHz
-./opv-pluto.sh --tx-freq 435000000 --rx-freq 440000000  # split operation
-./opv-pluto.sh -u ip:192.168.3.1            # custom Pluto IP
+./scripts/opv-pluto.sh                              # 435 MHz simplex (default)
+./scripts/opv-pluto.sh -f 905050000                 # 905.05 MHz
+./scripts/opv-pluto.sh --tx-freq 435000000 --rx-freq 440000000  # split operation
+./scripts/opv-pluto.sh -u ip:192.168.3.1            # custom Pluto IP
 ```
+
+It needs `iio_attr`, `iio_readdev` and `iio_writedev` (Debian and Raspberry Pi
+OS: `sudo apt install libiio-utils bc`).
 
 | Option | Description |
 |--------|-------------|
@@ -94,9 +97,41 @@ Full-duplex transceiver for use with Interlocutor (one script, like Dialogus).
 | `--tx-gain` / `--rx-gain` | dB (defaults −20 / 40) |
 | `--tx-port` / `--rx-port` | UDP ports to/from Interlocutor (57372 / 57373) |
 | `-u, --uri` | PlutoSDR URI (default ip:192.168.2.1) |
-| `-v` | Verbose |
+| `--buffer-size` | Samples per transfer to and from the PlutoSDR (default 43360, half a frame) |
+| `--lead-silence` | Milliseconds of silence sent ahead of each transmission (default 100) |
+| `--key-down-delay` | Milliseconds to wait after a transmission before switching the transmitter off (default 200) |
+| `--carrier-always-on` | Leave the transmitter on between transmissions |
+| `-P, --preamble` / `-n, --hang` | Preamble frames (default 1) / dummy frames before the postamble (default 25) |
+| `-v` | Verbose. Transmit-side messages go to `opv-tx.log` in the directory the script was started from, overwritten on each start |
 
-Interlocutor config: TX port = 57372, RX port = 57373.
+Interlocutor connects with
+`--target-type modem -i 127.0.0.1 -p 57372 --listen-port 57373`.
+
+**The transmitter is off between transmissions.** The script powers the
+PlutoSDR's transmit oscillator down when nobody is transmitting and when it
+exits, and powers it up about 25 ms before each transmission. The receiver is
+not affected, so full duplex still works. Without this the PlutoSDR radiates a
+carrier for as long as the script runs, and stations near each other see those
+carriers in their receive channel. `--carrier-always-on` gives the old
+behaviour.
+
+**Lead silence.** A short silence is sent ahead of each preamble so that the
+radio always has samples in hand. Without it, a transmission has a break
+where real frames give way to dummy frames and a receiver loses two frames at
+each break. It is not a longer preamble; the preamble is still one frame. On
+a Raspberry Pi 4, which takes about 23.5 ms to build one 40 ms frame, 40 ms
+was not enough and 80 ms was; the default is 100. A faster computer may need
+less.
+
+**Sample buffer.** The default is half a frame. Four frames (346880, the
+earlier value) fails on Raspberry Pi 4 stations with "Unable to refill
+buffer: Broken pipe", which kills the receive half of the script while the
+script keeps running.
+
+**Stations must agree in frequency to about 2 kHz.** That is the range of the
+streaming receiver's frequency tracking. PlutoSDRs of different board
+revisions have been seen several kilohertz apart at the same setting; see
+`opv_test/README.md`.
 
 ### opv-modem Modem Server
 
@@ -106,7 +141,13 @@ UDP server for Interlocutor (used internally by opv-pluto.sh).
 -l   Loopback: UDP → mod → demod → UDP        -p PORT  listen port (57372)
 -t   TX:       UDP → mod → stdout (to radio)  -r PORT  send port   (57373)
 -R   RX:       stdin (from radio) → demod → UDP
+-K CMD   TX: command that keys the transmitter up     -D MS  wait before keying down (200)
+-U CMD   TX: command that keys the transmitter down   -L MS  lead silence (100)
 ```
+
+In RX mode the demodulator is started as `opv-demod -s -r`, non-coherent
+streaming. With `-K` and `-U` the modem keys the transmitter for the length of
+each transmission; without them it leaves the transmitter alone.
 
 ### opv-mod Modulator
 
@@ -175,7 +216,9 @@ Two things:
 
 - **Batch vs live.** The `-c` coherent path is currently a *batch* (whole-capture)
   decode, including `-R` channelized operation. The *streaming* path (`-s`) is
-  non-coherent today. Live coherent, which means running the coherent front-end causally
+  non-coherent today, and that is what `opv-modem -R` uses on the air: streaming
+  coherent (`-s -c`) decoded no frames from an off-air recording that `-s` alone
+  decodes in full. Live coherent, which means running the coherent front-end causally
   inside `ChannelReceiver`, is in progress. The front-end is now causal-ready
   (forward timing loop, forward Costas, resolve-once parity/polarity), which was
   the blocker. The intent is for coherent to become the default and non-coherent
@@ -320,7 +363,6 @@ opv-cxx-demod/
 ├── Makefile              # builds opv-mod, opv-demod, opv-modem, opv-resample
 ├── README.md
 ├── LICENSE               # CERN-OHL-S-2.0
-├── opv-pluto.sh
 ├── bin/                  # built binaries (make)
 ├── src/
 │   ├── opv-mod.cpp       # modulator (self-contained, unchanged)
@@ -329,7 +371,8 @@ opv-cxx-demod/
 │   ├── opv-modem.cpp     # modem server (self-contained)
 │   └── opv-resample.cpp  # fractional-rate I/Q resampler (pipe filter)
 ├── examples/use_as_library.cpp
-├── scripts/              # opv-pluto-rx.sh, opv-pluto-tx.sh
+├── scripts/              # opv-pluto.sh and helpers
+├── opv_test/             # over-the-air test of a group of stations
 └── docs/
 ```
 
