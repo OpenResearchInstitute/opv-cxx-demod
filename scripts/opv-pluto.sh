@@ -48,6 +48,8 @@ TX_PORT=57372                        # Listen for frames from Interlocutor
 RX_PORT=57373                        # Send decoded frames to Interlocutor
 PREAMBLE_FRAMES=1                    # Preamble frame periods (each 40ms)
 HANG_FRAMES=25                       # Dummy frames before postamble
+KEY_TRANSMITTER=1                    # 1: transmitter is off between transmissions
+KEY_DOWN_DELAY_MS=200                # Wait after a transmission before switching off
 VERBOSE=0
 
 OPV_MODEM="$REPO_ROOT/bin/opv-modem"
@@ -88,6 +90,13 @@ Network Options:
 Session Options:
   -P, --preamble FRAMES  Preamble frame periods, each 40ms (default: $PREAMBLE_FRAMES)
   -n, --hang FRAMES      Dummy frames before postamble (default: $HANG_FRAMES)
+
+Transmitter Options:
+  --key-down-delay MS    Wait after a transmission before switching the
+                         transmitter off (default: $KEY_DOWN_DELAY_MS)
+  --carrier-always-on    Leave the transmitter on between transmissions
+                         (the PlutoSDR then radiates a carrier whenever
+                         this script is running)
 
 Other:
   -v, --verbose          Verbose output
@@ -161,6 +170,14 @@ while [[ $# -gt 0 ]]; do
             BUFFER_SIZE="$2"
             shift 2
             ;;
+        --key-down-delay)
+            KEY_DOWN_DELAY_MS="$2"
+            shift 2
+            ;;
+        --carrier-always-on)
+            KEY_TRANSMITTER=0
+            shift
+            ;;
         -v|--verbose)
             VERBOSE=1
             shift
@@ -224,6 +241,19 @@ format_freq() {
     fi
 }
 
+# Switch the PlutoSDR's transmit oscillator on or off. With it off, the
+# PlutoSDR radiates nothing; the receiver is not affected.
+TX_ON_CMD=""
+TX_OFF_CMD=""
+
+transmitter_off() {
+    [[ -n "$TX_OFF_CMD" ]] && $TX_OFF_CMD > /dev/null 2>&1
+}
+
+transmitter_on() {
+    [[ -n "$TX_ON_CMD" ]] && $TX_ON_CMD > /dev/null 2>&1
+}
+
 cleanup() {
     echo ""
     echo "Shutting down..."
@@ -241,6 +271,17 @@ cleanup() {
     [[ -n "$TX_FIFO" ]] && rm -f "$TX_FIFO"
     
     wait 2>/dev/null
+    
+    # Never leave the transmitter on after this script has stopped.
+    # TX_OFF_CMD is empty if we were interrupted before the radio was set up.
+    if [[ -n "$TX_OFF_CMD" ]]; then
+        if transmitter_off; then
+            echo "✓ Transmitter off"
+        else
+            echo "✗ Could not switch the transmitter off - it may still be radiating"
+        fi
+    fi
+    
     echo "✓ Stopped"
     exit 0
 }
@@ -277,6 +318,12 @@ echo ""
 echo "Configuring radio..."
 
 # TX settings
+TX_ON_CMD="iio_attr -u $PLUTO_URI -c ad9361-phy altvoltage1 powerdown 0"
+TX_OFF_CMD="iio_attr -u $PLUTO_URI -c ad9361-phy altvoltage1 powerdown 1"
+# The transmitter must be on while the frequency is set: the AD9361 driver's
+# transmit quadrature calibration fails if the oscillator is powered down,
+# and a previous run of this script leaves it powered down.
+transmitter_on
 iio_attr -u "$PLUTO_URI" -c ad9361-phy altvoltage1 frequency "$TX_FREQ" > /dev/null
 iio_attr -u "$PLUTO_URI" -c ad9361-phy -o voltage0 sampling_frequency "$SAMPLE_RATE" > /dev/null
 iio_attr -u "$PLUTO_URI" -c ad9361-phy -o voltage0 hardwaregain "$TX_GAIN" > /dev/null 2>&1 || true
@@ -290,6 +337,14 @@ iio_attr -u "$PLUTO_URI" -c ad9361-phy altvoltage0 frequency "$RX_FREQ" > /dev/n
 iio_attr -u "$PLUTO_URI" -c ad9361-phy -i voltage0 sampling_frequency "$SAMPLE_RATE" > /dev/null
 iio_attr -u "$PLUTO_URI" -c ad9361-phy -i voltage0 rf_bandwidth "$SAMPLE_RATE" > /dev/null 2>&1 || true
 iio_attr -u "$PLUTO_URI" -c ad9361-phy -i voltage0 hardwaregain "$RX_GAIN" > /dev/null 2>&1 || true
+
+# A previous run leaves the transmitter off. With keying, the modem switches
+# it on for each transmission; without, switch it on here and leave it on.
+if [[ $KEY_TRANSMITTER -eq 1 ]]; then
+    transmitter_off
+else
+    transmitter_on
+fi
 
 echo "✓ Radio configured"
 echo ""
@@ -307,6 +362,11 @@ fi
 echo "  TX Gain:    $TX_GAIN dB"
 echo "  RX Gain:    $RX_GAIN dB"
 echo "  Session:    preamble(${PREAMBLE_FRAMES}×40ms) + hang(${HANG_FRAMES} frames) + postamble"
+if [[ $KEY_TRANSMITTER -eq 1 ]]; then
+    echo "  Transmitter: off between transmissions (off ${KEY_DOWN_DELAY_MS} ms after each)"
+else
+    echo "  Transmitter: ALWAYS ON (carrier radiated between transmissions)"
+fi
 echo ""
 echo "  Interlocutor TX → UDP:$TX_PORT → Pluto TX"
 echo "  Pluto RX → UDP:$RX_PORT → Interlocutor RX"
@@ -326,12 +386,16 @@ IIO_TX_PID=$!
 
 # Start opv-modem TX mode writing to FIFO
 # IMPORTANT: stderr must NOT go into the FIFO — text bytes corrupt IQ alignment
-MODEM_TX_OPTS="-t -P $PREAMBLE_FRAMES -n $HANG_FRAMES -p $TX_PORT"
+# The options are an array because the keying commands contain spaces.
+MODEM_TX_OPTS=(-t -P "$PREAMBLE_FRAMES" -n "$HANG_FRAMES" -p "$TX_PORT")
+if [[ $KEY_TRANSMITTER -eq 1 ]]; then
+    MODEM_TX_OPTS+=(-K "$TX_ON_CMD" -U "$TX_OFF_CMD" -D "$KEY_DOWN_DELAY_MS")
+fi
 if [[ $VERBOSE -eq 1 ]]; then
-    MODEM_TX_OPTS="$MODEM_TX_OPTS -v"
-    $OPV_MODEM $MODEM_TX_OPTS > "$TX_FIFO" 2>opv-tx.log &
+    MODEM_TX_OPTS+=(-v)
+    "$OPV_MODEM" "${MODEM_TX_OPTS[@]}" > "$TX_FIFO" 2>opv-tx.log &
 else
-    $OPV_MODEM $MODEM_TX_OPTS > "$TX_FIFO" 2>/dev/null &
+    "$OPV_MODEM" "${MODEM_TX_OPTS[@]}" > "$TX_FIFO" 2>/dev/null &
 fi
 TX_PID=$!
 

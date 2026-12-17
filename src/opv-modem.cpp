@@ -96,6 +96,7 @@ constexpr int    HANG_TIMER_FRAMES_DEFAULT = 25; // dummy frames before postambl
 constexpr int    PREAMBLE_FRAMES_DEFAULT = 1;    // preamble frame periods (40ms each)
 constexpr int    FRAME_PERIOD_US = 40000;     // 40ms per frame
 constexpr int    IDLE_POLL_TIMEOUT_MS = 100;  // poll timeout when idle
+constexpr int    KEY_DOWN_DELAY_MS_DEFAULT = 200;  // samples still in the pipeline after a session ends
 
 // =============================================================================
 // TYPES
@@ -601,6 +602,56 @@ private:
 // IQ OUTPUT FUNCTIONS (deferred - need full PersistentDemodulator definition)
 // =============================================================================
 
+// =============================================================================
+// TRANSMITTER KEYING
+// =============================================================================
+//
+// The modem knows when a transmission starts and ends, but it does not talk
+// to the radio: it only writes IQ samples to stdout. So keying is done by
+// running a command supplied by whoever started the modem (opv-pluto.sh
+// supplies commands that power the PlutoSDR's transmit oscillator up and
+// down). With no commands given, the transmitter is left alone.
+//
+// The command's stdout is sent to /dev/null. In TX mode our stdout is the IQ
+// stream, and any text written into it would corrupt the samples.
+// Returns true if the command ran and exited with status 0.
+
+bool run_keying_command(const std::string& command, const char* what, bool verbose) {
+    if (command.empty()) {
+        return true;
+    }
+    
+    int64_t started_us = get_time_us();
+    pid_t pid = fork();
+    if (pid < 0) {
+        std::cerr << "KEYING: could not start " << what << " command\n";
+        return false;
+    }
+    if (pid == 0) {
+        int dev_null = open("/dev/null", O_WRONLY);
+        if (dev_null >= 0) {
+            dup2(dev_null, STDOUT_FILENO);
+            close(dev_null);
+        }
+        execl("/bin/sh", "sh", "-c", command.c_str(), (char*)nullptr);
+        _exit(127);
+    }
+    
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+        // interrupted by a signal: keep waiting for the command
+    }
+    bool succeeded = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    
+    if (!succeeded) {
+        std::cerr << "KEYING: " << what << " command failed: " << command << "\n";
+    } else if (verbose) {
+        std::cerr << "KEYING: " << what << " took "
+                  << (get_time_us() - started_us) / 1000 << " ms\n";
+    }
+    return succeeded;
+}
+
 void output_iq(const std::vector<IQSample>& iq, const IQOutputContext& ctx) {
     if (ctx.iq_out.is_open()) {
         ctx.iq_out.write(reinterpret_cast<const char*>(iq.data()),
@@ -700,6 +751,9 @@ void usage(const char* prog) {
     std::cerr << "  -o FILE     Save IQ to file\n";
     std::cerr << "  -n FRAMES   Hang timer frames before postamble (default: 25)\n";
     std::cerr << "  -P FRAMES   Preamble frame periods (default: 1, each 40ms)\n";
+    std::cerr << "  -K CMD      TX mode: command that switches the transmitter on (key up)\n";
+    std::cerr << "  -U CMD      TX mode: command that switches the transmitter off (key down)\n";
+    std::cerr << "  -D MS       Wait after the last samples before keying down (default: 200)\n";
     std::cerr << "  -v          Verbose\n";
     std::cerr << "  -q          Quiet\n";
     std::cerr << "  -h          Help\n";
@@ -727,9 +781,12 @@ int main(int argc, char* argv[]) {
     bool do_rewrite = false;
     int hang_timer_frames = HANG_TIMER_FRAMES_DEFAULT;
     int preamble_frames = PREAMBLE_FRAMES_DEFAULT;
+    std::string key_up_command;      // empty: transmitter is left alone
+    std::string key_down_command;    // empty: transmitter is left alone
+    int key_down_delay_ms = KEY_DOWN_DELAY_MS_DEFAULT;
     
     int opt;
-    while ((opt = getopt(argc, argv, "p:r:ltRc:d:o:n:P:vqh")) != -1) {
+    while ((opt = getopt(argc, argv, "p:r:ltRc:d:o:n:P:K:U:D:vqh")) != -1) {
         switch (opt) {
             case 'p': port = std::atoi(optarg); break;
             case 'r': response_port = std::atoi(optarg); break;
@@ -741,6 +798,9 @@ int main(int argc, char* argv[]) {
             case 'o': iq_file = optarg; break;
             case 'n': hang_timer_frames = std::atoi(optarg); break;
             case 'P': preamble_frames = std::atoi(optarg); break;
+            case 'K': key_up_command = optarg; break;
+            case 'U': key_down_command = optarg; break;
+            case 'D': key_down_delay_ms = std::atoi(optarg); break;
             case 'v': verbose = true; break;
             case 'q': quiet = true; break;
             default: usage(argv[0]);
@@ -1039,6 +1099,15 @@ int main(int argc, char* argv[]) {
     // IQ output context (shared by preamble, real, dummy, and postamble)
     IQOutputContext iq_ctx{tx_mode, iq_out, demod.get(), loopback};
     
+    // Transmitter keying (see run_keying_command). The transmitter is keyed
+    // for the length of a session plus key_down_delay_ms, and silent otherwise.
+    const bool keying_enabled = tx_mode && !key_up_command.empty() && !key_down_command.empty();
+    bool transmitter_keyed = false;
+    int64_t key_down_due_us = 0;     // 0: no key-down is waiting
+    if (keying_enabled) {
+        run_keying_command(key_down_command, "key down", verbose);   // start silent
+    }
+    
     while (g_running) {
         int64_t now = get_time_us();
         
@@ -1057,6 +1126,10 @@ int main(int argc, char* argv[]) {
         
         // Adaptive timeout: tight during active session, relaxed when idle
         int timeout_ms = session.poll_timeout_ms(now);
+        if (key_down_due_us != 0) {
+            int until_key_down_ms = (int)std::max<int64_t>(0, (key_down_due_us - now) / 1000);
+            timeout_ms = std::min(timeout_ms, until_key_down_ms);
+        }
         int ret = poll(fds, nfds, timeout_ms);
         
         if (ret < 0) {
@@ -1065,6 +1138,14 @@ int main(int argc, char* argv[]) {
         }
         
         now = get_time_us();  // refresh after poll
+        
+        // Key down once the last session's samples have had time to leave the
+        // radio, unless a new session has started in the meantime.
+        if (key_down_due_us != 0 && now >= key_down_due_us && session.is_idle()) {
+            run_keying_command(key_down_command, "key down", verbose);
+            transmitter_keyed = false;
+            key_down_due_us = 0;
+        }
         
         // =================================================================
         // HANDLE INCOMING UDP FRAMES (real content from Interlocutor)
@@ -1093,6 +1174,15 @@ int main(int argc, char* argv[]) {
                 if (session.is_idle()) {
                     if (verbose) {
                         std::cerr << "SESSION: Starting transmission for " << station_id << "\n";
+                    }
+                    
+                    // Key up before any samples are produced. If the previous
+                    // session's key-down is still waiting, the transmitter is
+                    // still on: cancel the key-down and carry on.
+                    key_down_due_us = 0;
+                    if (keying_enabled && !transmitter_keyed) {
+                        run_keying_command(key_up_command, "key up", verbose);
+                        transmitter_keyed = true;
                     }
                     
                     // Emit preamble: raw 1100 pattern, no sync word or FEC
@@ -1171,6 +1261,10 @@ int main(int argc, char* argv[]) {
                 
                 total_dummy_frames += session.session_dummy_frames;
                 session.reset();
+                
+                if (keying_enabled) {
+                    key_down_due_us = get_time_us() + (int64_t)key_down_delay_ms * 1000;
+                }
             
             } else {
                 // Still hanging — send a dummy frame to keep the carrier alive
@@ -1242,6 +1336,14 @@ int main(int argc, char* argv[]) {
         }
         frame_t postamble = make_postamble_frame(session.last_real_frame);
         modulate_and_output(postamble, modulator, iq_ctx);
+    }
+    
+    // Never leave the transmitter on when the modem exits.
+    if (keying_enabled) {
+        if (transmitter_keyed) {
+            usleep((useconds_t)key_down_delay_ms * 1000);
+        }
+        run_keying_command(key_down_command, "key down", verbose);
     }
     
     // Trailing zeros for file
