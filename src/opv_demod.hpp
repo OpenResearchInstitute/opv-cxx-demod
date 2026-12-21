@@ -1138,6 +1138,21 @@ public:
     SyncState get_state() const { return state_; }
     int get_total_frames() const { return total_frames_; }
 
+    // End-of-transmission reset (postamble seen). Drops to HUNTING and forgets
+    // all per-acquisition state. Deliberately does NOT touch symbol_locked_:
+    // that gate belongs to the caller. ChannelReceiver re-drives it every
+    // symbol; SingleStreamDecodeReceiver and CoherentChannelReceiver set it
+    // true once and never again, so clearing it here would deafen them.
+    void force_reset() {
+        state_ = SyncState::HUNTING;
+        collecting_payload_ = false;
+        pending_frame_.clear();
+        consecutive_misses_ = 0;
+        symbols_since_sync_ = 0;
+        prev_norm_corr_ = 0.0;
+        prev_raw_corr_  = 0.0;
+    }
+
     // Resolve the 4-fold parity/polarity ambiguity using the sync word, returning
     // the single soft stream (polarity applied) that process()/FrameDecoder use.
     // Valid because parity and polarity are global constants for the stream. This
@@ -1508,6 +1523,46 @@ inline std::vector<double> SyncTracker::resolve(const std::vector<double>& dec0,
 }
 
 //------------------------------------------------------------------------------
+// PostambleRecognizer
+//------------------------------------------------------------------------------
+// The postamble is an ordinary encoded frame (randomized, FEC, interleaved), so
+// its Barker-11 fill is only visible AFTER decoding. Frame alignment is already
+// known at that point, so this is a fixed-position comparison of the decoded
+// payload against the known fill, not a sliding correlator.
+//
+// The receiver DELIVERS the postamble like any other frame and then returns to
+// searching. It is not swallowed the way the preamble is: the preamble is a
+// training waveform with no header, the postamble is a frame that says "this
+// station is done", and hosts and repeaters downstream need to see it.
+//
+// Payload bytes 12..132 hold 88 back-to-back copies of 11100010010 (968 bits);
+// byte 133 is the 0x00 COBS delimiter and is not scored.
+//------------------------------------------------------------------------------
+class PostambleRecognizer {
+public:
+    static constexpr size_t HEADER_BYTES = 12;
+    static constexpr size_t FILL_BYTES   = FRAME_BYTES - HEADER_BYTES - 1;  // 121
+    static constexpr int    FILL_BITS    = int(FILL_BYTES) * 8;             // 968
+    // Unrelated payloads mismatch in about half the bits (484 +/- 16); a dummy
+    // frame mismatches in exactly 440. One quarter leaves a wide margin both ways.
+    static constexpr int    MAX_BIT_ERRORS = FILL_BITS / 4;                 // 242
+
+    // Number of payload bits that differ from the postamble fill (0..968).
+    static int bit_errors(const std::array<uint8_t, FRAME_BYTES>& frame) {
+        static constexpr uint8_t BARKER_11_FILL[11] = {
+            0xE2, 0x5C, 0x4B, 0x89, 0x71, 0x2E, 0x25, 0xC4, 0xB8, 0x97, 0x12 };
+        int errors = 0;
+        for (size_t i = 0; i < FILL_BYTES; ++i)
+            errors += __builtin_popcount(frame[HEADER_BYTES + i] ^ BARKER_11_FILL[i % 11]);
+        return errors;
+    }
+
+    static bool is_a_postamble(const std::array<uint8_t, FRAME_BYTES>& frame) {
+        return bit_errors(frame) <= MAX_BIT_ERRORS;
+    }
+};
+
+//------------------------------------------------------------------------------
 // ChannelReceiver - high-level per-channel orchestration (streaming)
 //------------------------------------------------------------------------------
 // Owns one channel's complete receive chain (demodulator + symbol-lock detector
@@ -1576,7 +1631,19 @@ public:
                 if (metric >= 0) {
                     f.metric       = metric;
                     f.sync_quality = res.sync_quality;
+                    // Every decoded frame is delivered, the postamble included:
+                    // it is a real frame with a header, and whatever sits above
+                    // the modem needs it to know the transmission is over.
                     on_frame(static_cast<const Frame&>(f));
+                    if (PostambleRecognizer::is_a_postamble(f.bytes)) {
+                        // The transmitter is committed to stopping, so the next
+                        // frame boundary means nothing. Go back to searching
+                        // now instead of flywheeling through noise.
+                        sym_lock_.reset();
+                        tracker_.force_reset();
+                        tracker_.set_symbol_lock(false);
+                        demod_.set_tracking_enabled(false);
+                    }
                 }
             }
         }
@@ -1722,6 +1789,14 @@ public:
                     // Committed: emit this hypothesis' frames (any metric -- real
                     // channel errors are valid corrected data); suppress the rest.
                     on_frame(static_cast<const Frame&>(f));
+                    if (PostambleRecognizer::is_a_postamble(f.bytes)) {
+                        // Delivered above; now end the transmission. Every
+                        // hypothesis starts over and the next burst
+                        // re-resolves from scratch.
+                        for (auto& t : trk_) t.force_reset();
+                        committed_ = -1;
+                        break;
+                    }
                 }
             }
             // Release the commitment when the committed hypothesis loses lock
@@ -1808,6 +1883,8 @@ public:
                 f.sync_quality = res.sync_quality;
                 f.channel      = channel_;
                 on_frame(static_cast<const Frame&>(f));
+                if (PostambleRecognizer::is_a_postamble(f.bytes))
+                    tracker_.force_reset();      // delivered; back to searching
             }
         }
     }
