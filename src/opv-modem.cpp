@@ -832,6 +832,8 @@ void usage(const char* prog) {
     std::cerr << "  -l          Loopback mode: mod → demod → return to sender\n";
     std::cerr << "  -t          TX mode: output IQ samples to stdout (for PlutoSDR)\n";
     std::cerr << "  -R          RX mode: read IQ from stdin, send frames to UDP\n";
+    std::cerr << "  -C          RX mode: use the coherent receiver (opv-demod -s -c).\n";
+    std::cerr << "              Default is the non-coherent receiver (opv-demod -s)\n";
     std::cerr << "  -c CALL     Rewrite callsign on returned frames (loopback repeater)\n";
     std::cerr << "  -d PATH     Path to opv-demod binary (default: ./bin/opv-demod)\n";
     std::cerr << "  -o FILE     Save IQ to file\n";
@@ -860,6 +862,7 @@ int main(int argc, char* argv[]) {
     bool loopback = false;
     bool tx_mode = false;   // Output IQ to stdout for PlutoSDR
     bool rx_mode = false;   // Read IQ from stdin, send frames via UDP
+    bool rx_coherent = false;   // -C: RX mode runs opv-demod -s -c (default: non-coherent)
     bool verbose = false;
     bool quiet = false;
     std::string iq_file;
@@ -875,13 +878,14 @@ int main(int argc, char* argv[]) {
     int lead_silence_ms = LEAD_SILENCE_MS_DEFAULT;
     
     int opt;
-    while ((opt = getopt(argc, argv, "p:r:ltRc:d:o:n:P:K:U:D:L:vqh")) != -1) {
+    while ((opt = getopt(argc, argv, "p:r:ltRCc:d:o:n:P:K:U:D:L:vqh")) != -1) {
         switch (opt) {
             case 'p': port = std::atoi(optarg); break;
             case 'r': response_port = std::atoi(optarg); break;
             case 'l': loopback = true; break;
             case 't': tx_mode = true; break;
             case 'R': rx_mode = true; break;
+            case 'C': rx_coherent = true; break;
             case 'c': rewrite_callsign = optarg; break;
             case 'd': demod_path = optarg; break;
             case 'o': iq_file = optarg; break;
@@ -1015,11 +1019,19 @@ int main(int argc, char* argv[]) {
             close(pipe_to_demod[0]);
             close(pipe_from_demod[1]);
             
-            // Streaming receive is non-coherent. Streaming coherent ("-s", "-c")
-            // decoded no frames at all from a real off-air signal (0 of about
-            // 149 on a recording that "-s" alone decodes), so it is not used
-            // here until live coherent is proven on the air.
-            execlp(demod_path.c_str(), demod_path.c_str(), "-s", "-r", nullptr);
+            // Streaming receive is non-coherent unless -C was given.
+            //
+            // History: until 21 December 2026 streaming coherent ("-s", "-c")
+            // delivered no frames from an off-air signal. On 22 December, on a
+            // link with 70 cm antennas at both ends, it delivered 331 frames
+            // from a 30 second recording, all with the right station header,
+            // against 322 right and 23 wrong for non-coherent. That is one
+            // recording on one link, so non-coherent stays the default until
+            // coherent has been compared live on all the stations.
+            if (rx_coherent)
+                execlp(demod_path.c_str(), demod_path.c_str(), "-s", "-c", "-r", nullptr);
+            else
+                execlp(demod_path.c_str(), demod_path.c_str(), "-s", "-r", nullptr);
             std::cerr << "Error executing " << demod_path << "\n";
             _exit(1);
         }

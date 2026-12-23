@@ -75,6 +75,7 @@ int main(int argc, char* argv[]) {
     int    ted_decim = 1;      // -D N: coherent timing-TED update interval (1 = every symbol)
     int    mf_taps = 0;        // -M N: force matched-filter taps (0 = adaptive)
     const char* soft_dump_path = nullptr;  // -X file: tap dec0 as int16 soft stream
+    bool   acquisition = true; // -A: turn OFF de Buda acquisition (coherent streaming, for comparison)
     
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "-q")) quiet = true;
@@ -85,6 +86,7 @@ int main(int argc, char* argv[]) {
         else if (!strcmp(argv[i], "-D") && i + 1 < argc) ted_decim = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-M") && i + 1 < argc) mf_taps = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-X") && i + 1 < argc) soft_dump_path = argv[++i];
+        else if (!strcmp(argv[i], "-A")) acquisition = false;
         else if (!strcmp(argv[i], "-a") && i + 1 < argc) afc_bw = atof(argv[++i]);
         else if (!strcmp(argv[i], "-p") && i + 1 < argc) pll_bw = atof(argv[++i]);
         else if (!strcmp(argv[i], "-o") && i + 1 < argc) {
@@ -101,6 +103,8 @@ int main(int argc, char* argv[]) {
             fprintf(stderr, "  -a <bw>     AFC bandwidth (default: 0.001)\n");
             fprintf(stderr, "  -o <hz>     Initial frequency offset (streaming mode)\n");
             fprintf(stderr, "  -p <hz>     PLL bandwidth in Hz (default: 50, coherent only)\n");
+            fprintf(stderr, "  -A          Coherent streaming: turn OFF signal acquisition (the\n");
+            fprintf(stderr, "              receiver as it was before 21 Dec 2026; for comparison only)\n");
             fprintf(stderr, "  -h          Help\n");
             return 0;
         }
@@ -134,6 +138,8 @@ int main(int argc, char* argv[]) {
             fprintf(stderr, "Streaming mode (COHERENT): processing data as it arrives...\n\n");
 
         CoherentChannelReceiver rx;
+        rx.set_acquisition(acquisition);
+        rx.set_acquisition_quiet(quiet);
         rx.set_ted_decim(ted_decim);
         if (mf_taps > 0) rx.set_mf_taps(mf_taps);
         std::FILE* soft_dump_fp = nullptr;
@@ -198,6 +204,9 @@ int main(int argc, char* argv[]) {
                     decoded, perfect, decoded - perfect);
             fprintf(stderr, "Total: %zu symbols, locked hypothesis: %d\n",
                     rx.total_symbols(), rx.locked_hyp());
+            if (acquisition)
+                fprintf(stderr, "Acquisitions: %d, last carrier offset %+.0f Hz\n",
+                        rx.acquisitions(), rx.carrier_offset());
             double fe = rx.frontend_secs(), fr = rx.framing_secs(), tot = fe + fr + 1e-9;
             fprintf(stderr, "Profile: front-end %.3fs (%.0f%%)  framing+decode %.3fs (%.0f%%)\n",
                     fe, 100.0*fe/tot, fr, 100.0*fr/tot);

@@ -63,22 +63,25 @@ clean:
 # Basic loopback test (mod → demod)
 test: all test-codec test-sync-resolver
 	@echo "=== Pipe Loopback Test ==="
-	@$(BINDIR)/opv-mod -S W5NYV -B 5 | $(BINDIR)/opv-demod -s 2>&1 | grep -E "Station|Token|Summary"
+	@$(BINDIR)/opv-mod -S W5NYV -B 5 -P | $(BINDIR)/opv-demod -s 2>&1 | grep -E "Station|Token|Summary"
+
+# The loopback tests send the one-frame preamble (opv-mod -P), because every
+# transmission on the air has one: opv-modem always sends it. Without a preamble
+# a receiver loses the first frame while it acquires, and until 21 December 2026
+# these tests were written around that loss (4 of 5, 9 of 10).
 
 # Raw mode loopback test
-# Note: the sync state machine requires 2 frames to acquire (HUNTING→VERIFYING→LOCKED),
-# so the first frame is always consumed by acquisition. With N frames in, N-1 come out
-# (starting from frame index 1). We send 5 frames and verify we get 4 back with
+# We send a preamble and 5 frames and verify all 5 come back, in order, with
 # correct payload content.
 test-raw: all
 	@echo "=== Raw Mode Loopback Test ==="
 	@python3 -c "import sys; [sys.stdout.buffer.write(bytes([0,0,3,0x74,0x26,0x97,0xBB,0xAA,0xDD]+[0]*3+[(i+j)&0xFF for j in range(122)])) for i in range(5)]" | \
-		$(BINDIR)/opv-mod -R | $(BINDIR)/opv-demod -s -r > /tmp/test_out.bin 2>/dev/null
+		$(BINDIR)/opv-mod -R -P | $(BINDIR)/opv-demod -s -r > /tmp/test_out.bin 2>/dev/null
 	@python3 -c "import sys; [sys.stdout.buffer.write(bytes([0,0,3,0x74,0x26,0x97,0xBB,0xAA,0xDD]+[0]*3+[(i+j)&0xFF for j in range(122)])) for i in range(5)]" > /tmp/test_in.bin
 	@IN=$$(wc -c < /tmp/test_in.bin); OUT=$$(wc -c < /tmp/test_out.bin); \
 	 IN_FRAMES=$$((IN / 134)); OUT_FRAMES=$$((OUT / 134)); \
-	 python3 -c "a=open('/tmp/test_in.bin','rb').read(); b=open('/tmp/test_out.bin','rb').read(); exit(0 if a[134:134+len(b)]==b else 1)" && \
-	 echo "✓ Raw mode: $${OUT_FRAMES}/$$(( IN_FRAMES - 1 )) frames match (1 consumed by sync acquisition)"
+	 python3 -c "a=open('/tmp/test_in.bin','rb').read(); b=open('/tmp/test_out.bin','rb').read(); exit(0 if a==b else 1)" && \
+	 echo "✓ Raw mode: $${OUT_FRAMES}/$${IN_FRAMES} frames match"
 
 # Server loopback test (requires opv-modem running)
 test-server: all
@@ -107,17 +110,17 @@ test-rx: all
 		'sock.settimeout(3.0)' \
 		'count = [0]' \
 		'def recv():' \
-		'    while count[0] < 3:' \
+		'    while count[0] < 5:' \
 		'        try:' \
 		'            data, _ = sock.recvfrom(256)' \
 		'            if len(data) == 134: count[0] += 1' \
 		'        except: break' \
 		't = threading.Thread(target=recv); t.start()' \
 		'time.sleep(0.2)' \
-		'mod = subprocess.Popen(["$(BINDIR)/opv-mod", "-S", "TEST", "-B", "5"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)' \
+		'mod = subprocess.Popen(["$(BINDIR)/opv-mod", "-S", "TEST", "-B", "5", "-P"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)' \
 		'modem = subprocess.Popen(["$(BINDIR)/opv-modem", "-R", "-r", "57399", "-q"], stdin=mod.stdout, stderr=subprocess.DEVNULL)' \
 		'mod.stdout.close(); modem.wait(); t.join()' \
-		'print("✓ RX mode: {}/4 frames received via UDP".format(count[0]) if count[0] >= 3 else "✗ RX mode: only {}/4 frames received".format(count[0]))' \
+		'print("✓ RX mode: {}/5 frames received via UDP".format(count[0]) if count[0] >= 5 else "✗ RX mode: only {}/5 frames received".format(count[0]))' \
 		> /tmp/test_rx.py
 	@python3 /tmp/test_rx.py
 
@@ -126,7 +129,7 @@ test-rx: all
 # frames as non-coherent. Fewer frames = Costas loop regression.
 test-coherent: all
 	@echo "=== Coherent Mode Loopback Test ==="
-	@$(BINDIR)/opv-mod -S W5NYV -B 10 > /tmp/test_coherent.iq 2>/dev/null
+	@$(BINDIR)/opv-mod -S W5NYV -B 10 -P > /tmp/test_coherent.iq 2>/dev/null
 	@NC=$$($(BINDIR)/opv-demod -s -r -q < /tmp/test_coherent.iq 2>/dev/null | wc -c); NC=$$((NC / 134)); \
 	 CO=$$($(BINDIR)/opv-demod -s -c -r -q < /tmp/test_coherent.iq 2>/dev/null | wc -c); CO=$$((CO / 134)); \
 	 echo "  Non-coherent: $${NC}/10 frames decoded"; \
@@ -136,6 +139,25 @@ test-coherent: all
 	 else \
 	   echo "✗ Coherent mode: REGRESSION ($${CO} < $${NC})"; exit 1; \
 	 fi
+
+# Noise-before-burst test. The loopback tests above start a burst at the first
+# sample. On the air there is receiver noise before every transmission, a
+# carrier offset, and no alignment between the transmitter's symbols and the
+# receiver's samples; this test supplies all three and counts frames.
+#   make test-coherent-noise                  # streaming coherent, quick
+#   make test-coherent-noise MODE=full        # 10 runs per row, 2 minutes of noise
+#   make test-coherent-noise FLAGS="-s"       # the non-coherent receiver
+#   make test-coherent-noise FLAGS="-s -c -A" # coherent as it was before 21 Dec 2026 (fails)
+MODE  ?= quick
+FLAGS ?= -s -c
+$(BINDIR)/channel_sim: tests/channel_sim.cpp | $(BINDIR)
+	$(CXX) -std=c++17 -O3 $(ARCH_FLAGS) -Wall -o $@ $<
+$(BINDIR)/debuda_probe: tests/debuda_probe.cpp src/opv_demod.hpp | $(BINDIR)
+	$(CXX) $(CXXFLAGS) -Isrc -o $@ $<
+$(BINDIR)/coherent_probe: tests/coherent_probe.cpp src/opv_demod.hpp | $(BINDIR)
+	$(CXX) $(CXXFLAGS) -Isrc -o $@ $<
+test-coherent-noise: all $(BINDIR)/channel_sim
+	@BINDIR=$(BINDIR) FLAGS="$(FLAGS)" bash tests/coherent_noise_test.sh $(MODE)
 
 # Side-by-side comparison of coherent vs non-coherent under noise + frequency offset.
 # The 3dB coherent advantage is most visible when residual frequency offset is present:
@@ -166,7 +188,7 @@ test-coherent-compare: all
 		'    phase += phase_inc' \
 		'sys.stdout.buffer.write(out)' \
 		> /tmp/awgn_offset.py
-	@$(BINDIR)/opv-mod -S W5NYV -B 50 2>/dev/null | python3 /tmp/awgn_offset.py > /tmp/test_noisy.iq
+	@$(BINDIR)/opv-mod -S W5NYV -B 50 -P 2>/dev/null | python3 /tmp/awgn_offset.py > /tmp/test_noisy.iq
 	@NC=$$($(BINDIR)/opv-demod -s -r -q < /tmp/test_noisy.iq 2>/dev/null | wc -c); NC=$$((NC / 134)); \
 	 CO=$$($(BINDIR)/opv-demod -s -c -r -q < /tmp/test_noisy.iq 2>/dev/null | wc -c); CO=$$((CO / 134)); \
 	 echo "  Non-coherent: $${NC}/50 frames decoded"; \
@@ -261,7 +283,7 @@ test-doppler: all
 		'    phase += phase_inc' \
 		'sys.stdout.buffer.write(out)' \
 		> /tmp/doppler.py
-	@$(BINDIR)/opv-mod -S W5NYV -B 100 2>/dev/null | python3 /tmp/doppler.py > /tmp/test_doppler.iq
+	@$(BINDIR)/opv-mod -S W5NYV -B 100 -P 2>/dev/null | python3 /tmp/doppler.py > /tmp/test_doppler.iq
 	@NC=$$($(BINDIR)/opv-demod -s -r -q < /tmp/test_doppler.iq 2>/dev/null | wc -c); NC=$$((NC / 134)); \
 	 CO=$$($(BINDIR)/opv-demod -s -c -r -q < /tmp/test_doppler.iq 2>/dev/null | wc -c); CO=$$((CO / 134)); \
 	 echo "  Non-coherent: $${NC}/100 frames decoded"; \
@@ -275,4 +297,4 @@ test-doppler: all
 	   echo "✗ Coherent underperforms under Doppler — Costas loop investigation needed"; \
 	 fi
 
-.PHONY: all clean test test-codec test-raw test-server test-server-send test-rx test-coherent test-coherent-compare test-doppler
+.PHONY: all clean test test-codec test-raw test-server test-server-send test-rx test-coherent test-coherent-noise test-coherent-compare test-doppler

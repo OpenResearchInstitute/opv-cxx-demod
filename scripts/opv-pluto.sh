@@ -52,6 +52,7 @@ KEY_TRANSMITTER=1                    # 1: transmitter is off between transmissio
 KEY_DOWN_DELAY_MS=200                # Wait after a transmission before switching off
 LEAD_SILENCE_MS=100                  # Silence sent ahead of each transmission (40 is too little on a Pi 4)
 VERBOSE=0
+COHERENT=0                           # 1: coherent receiver (--coherent); default non-coherent
 
 OPV_MODEM="$REPO_ROOT/bin/opv-modem"
 
@@ -100,6 +101,11 @@ Transmitter Options:
   --carrier-always-on    Leave the transmitter on between transmissions
                          (the PlutoSDR then radiates a carrier whenever
                          this script is running)
+
+Receive:
+  --coherent             Use the coherent receiver. The default is the
+                         non-coherent one; see "Streaming coherent" in the
+                         README for where coherent stands.
 
 Other:
   -v, --verbose          Verbose output
@@ -183,6 +189,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --carrier-always-on)
             KEY_TRANSMITTER=0
+            shift
+            ;;
+        --coherent)
+            COHERENT=1
             shift
             ;;
         -v|--verbose)
@@ -368,6 +378,11 @@ else
 fi
 echo "  TX Gain:    $TX_GAIN dB"
 echo "  RX Gain:    $RX_GAIN dB"
+if [[ $COHERENT -eq 1 ]]; then
+    echo "  Receiver:   coherent (--coherent)"
+else
+    echo "  Receiver:   non-coherent"
+fi
 echo "  Session:    preamble(${PREAMBLE_FRAMES}×40ms) + hang(${HANG_FRAMES} frames) + postamble"
 if [[ $KEY_TRANSMITTER -eq 1 ]]; then
     echo "  Transmitter: off between transmissions (off ${KEY_DOWN_DELAY_MS} ms after each)"
@@ -412,12 +427,14 @@ TX_PID=$!
 # =============================================================================
 
 # Start RX pipeline: iio_readdev | opv-modem -R
-# opv-modem spawns `opv-demod -s -r` (non-coherent streaming receive; live
-# coherent decoded nothing off the air and is not used here yet).
+# opv-modem spawns `opv-demod -s -r` (non-coherent streaming receive), or with
+# --coherent `opv-demod -s -c -r`. Non-coherent is the default until coherent
+# has been compared live on all the stations.
 # Native standalone Pluto runs at 2.168 MSPS / 40 sps, so no channel-rate
 # (-R demod) flag is needed.
 MODEM_RX_OPTS="-R -r $RX_PORT -d $OPV_DEMOD"
 [[ $VERBOSE -eq 1 ]] && MODEM_RX_OPTS="$MODEM_RX_OPTS -v"
+[[ $COHERENT -eq 1 ]] && MODEM_RX_OPTS="$MODEM_RX_OPTS -C"
 
 $IIO_READ_CMD -u "$PLUTO_URI" -b "$BUFFER_SIZE" cf-ad9361-lpc | $OPV_MODEM $MODEM_RX_OPTS 2>&1 &
 RX_PID=$!

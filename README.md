@@ -27,6 +27,7 @@ the three layers you change, which are waveform, framing, FEC, and what you keep
 ```bash
 make                                # build all binaries into bin/
 make test-coherent                  # coherent loopback self-test
+make test-coherent-noise            # coherent with noise before the burst, as on the air
 ./scripts/opv-pluto.sh -f 435000000 -v      # full transceiver with Interlocutor (PlutoSDR)
 ```
 
@@ -180,7 +181,9 @@ Usage: bin/opv-demod [options] < input.iq
   -c            Coherent mode (Costas + 2T detector; ~6 dB through the FEC)
   -R <rate>     Channelized input rate in Hz -> fractional-timing front-end
                 (e.g. -R 625000 for a 625 ksps channel; coherent only)
-  -s            Streaming mode (real-time from radio; non-coherent today)
+  -s            Streaming mode (real-time from radio). With -c: streaming coherent
+  -A            With -s -c: turn OFF signal acquisition, giving the coherent
+                receiver as it was before 21 Dec 2026 (for comparison only)
   -r            Raw output (134-byte frames to stdout)
   -p <hz>       PLL bandwidth (default 50, coherent only)
   -a <bw>       AFC bandwidth alpha (default 0.001, non-coherent)
@@ -227,18 +230,107 @@ detector's gain is real and shows in batch comparison at the operating SNR.
 
 Two things:
 
-- **Batch vs live.** The `-c` coherent path is currently a *batch* (whole-capture)
-  decode, including `-R` channelized operation. The *streaming* path (`-s`) is
-  non-coherent today, and that is what `opv-modem -R` uses on the air: streaming
-  coherent (`-s -c`) decoded no frames from an off-air recording that `-s` alone
-  decodes in full. Live coherent, which means running the coherent front-end causally
-  inside `ChannelReceiver`, is in progress. The front-end is now causal-ready
-  (forward timing loop, forward Costas, resolve-once parity/polarity), which was
-  the blocker. The intent is for coherent to become the default and non-coherent
-  to be retired once live coherent is proven on the bench.
+- **Batch vs live.** `-c` alone is a *batch* (whole-capture) decode, including
+  `-R` channelized operation. `-s -c` is the *streaming* coherent receiver
+  (`CoherentChannelReceiver`). Until 21 December 2026 it decoded no frames from
+  an off-air recording that `-s` alone decodes in full; the section
+  "Streaming coherent: acquisition" below says why and what changed. It now
+  passes a bench test with noise before the burst, and on 22 December 2026 it
+  delivered 331 frames from a 30 second off-air recording, all with the right
+  station header (non-coherent: 322 right, 23 wrong). That is one recording
+  on one link, so `opv-modem -R` still starts the non-coherent receiver by
+  default. To run coherent live: `opv-modem -R -C`, or
+  `scripts/opv-pluto.sh --coherent`. The intent is for coherent to become the
+  default and non-coherent to be retired once it has been compared live on
+  all the stations.
 - **Loop tuning is a bench activity.** The fractional timing loop functions in
   simulation and is bounded (anti-windup), but its bandwidth and lock thresholds
   are finalized against a real link, not synthetic drift.
+
+### Streaming coherent: acquisition
+
+A receiver on the air is listening to noise when a transmission starts, the
+transmitter is off frequency by some amount, and its symbols fall anywhere
+against the receiver's sample count. `CoherentChannelReceiver` used to have
+nothing for any of the three: its loops ran on the noise, its four sync
+trackers searched the noise, and it had no coarse carrier estimate. It passed
+`make test-coherent` because that test starts a burst at the first sample.
+
+`DeBudaAcquisition` now sits in front of it. Squaring an MSK signal removes the
+data and leaves two spectral lines, at twice the carrier offset plus and minus
+half the symbol rate (de Buda, 1972). It is the same estimator the batch
+decoder already used for its coarse carrier. The receiver looks for the pair
+once per window (32768 samples, 15.1 ms, at the native rate):
+
+| The two lines tell it | Used for |
+|---|---|
+| both are there | an MSK signal at this symbol rate is present. Noise has neither, and an unmodulated carrier has only one. |
+| where the pair sits | the carrier offset, searched over ±5 kHz |
+| their phase difference | where the symbols start |
+
+| State | Meaning |
+|---|---|
+| SEARCHING | No signal. Timing and Costas loops held at zero, sync search off. |
+| ACQUIRED | Lines seen. The demodulator is started on the measured carrier and symbol timing; 256 symbols later, once the loops have settled, the four trackers hunt for the sync word. Two windows without the lines: back to SEARCHING. |
+| TRACKING | A hypothesis is committed and frames are flowing. A postamble returns it to SEARCHING at once; three missed sync words return it to ACQUIRED. |
+
+When it finds or loses a signal it prints a line on stderr (not with `-q`):
+`[acq] MSK signal found: carrier +812 Hz, lines 39 dB over noise`.
+
+The timing loop's default gains also changed, from fixed 0.06 and 0.0025 to
+0.0032 and 2.56e-6 times the samples per symbol. With the old gains the loop's
+integrator wandered on noise even while tracking a signal, and frames were lost
+from about 5 dB below the noise.
+
+**The test.** `make test-coherent-noise` (`tests/coherent_noise_test.sh`) puts
+a transmission on a simulated channel (`tests/channel_sim.cpp`): receiver
+noise before, during and after, a carrier offset, a random carrier phase and a
+random symbol alignment. A transmission is what `opv-modem` sends: preamble,
+20 real frames, 25 dummy frames, postamble, so 46 frames to deliver. Levels are
+like a PlutoSDR recording: noise 94 counts rms and the signal 12 dB above it
+unless the row says otherwise. Signal-to-noise figures are per sample at
+2.168 Msps; add 16 dB for Es/N0.
+
+Frames intact, 10 runs per row (`MODE=full`), 21 December 2026, bench only:
+
+| Scenario | Frames sent | Coherent before | Coherent now | Non-coherent |
+|---|---|---|---|---|
+| Burst at the first sample (what `test-coherent` does) | 460 | 460 | 460 | 460 |
+| 400 ms of noise first, on frequency | 460 | 232, 85 garbage | 460 | 460 |
+| 400 ms of noise first, 300 Hz high | 460 | 256, 82 garbage | 460 | 460 |
+| 400 ms of noise first, 1900 Hz high | 460 | 0 | 460 | 414, 45 garbage |
+| 400 ms of noise first, 1900 Hz low | 460 | 1, 2 garbage | 460 | 460 |
+| Three stations in turn, 120 ms apart, -800, +100, +1000 Hz | 1380 | 545, 134 garbage | 1380 | 1380 |
+| Four one-frame messages, 400 ms apart, 1200 Hz low | 1080 | 311, 135 garbage | 1080 | 1080 |
+| Bare carrier for 100 ms before the burst | 460 | 203, 54 garbage | 460 | 460 |
+| Signal 0 dB over noise | 460 | 185, 32 garbage | 460 | 460 |
+| Signal 6 dB under noise | 460 | 127, 92 garbage | 460 | 404, 8 garbage |
+| Signal 8 dB under noise | 460 | 113, 62 garbage | 460 | 304, 152 garbage |
+| Signal 10 dB under noise | 460 | 0 | 39, 5 garbage | 0, 425 garbage |
+| 120 s of noise alone | 0 | 0 frames | 0 frames | 0 frames |
+
+Known limits, all measured on the bench:
+
+- At 10 dB under the noise the coherent receiver delivers almost nothing (39
+  of 460), although its decoder is still recovering frames there. The rule
+  that commits to a parity and polarity hypothesis needs a Viterbi metric of
+  1072 or less, and intact frames score above that from about -10 dB. Not
+  changed yet.
+- A stream with no preamble loses its first frame, because no signal is
+  declared until the first window ends. The non-coherent receiver loses it
+  too. Every transmission on the air has a preamble, and the loopback tests
+  now send one (`opv-mod -P`), so they read 5 of 5 and 10 of 10.
+- The carrier search covers ±5 kHz. Just outside it the receiver can start on
+  a false reading 6775 Hz away, which a preamble produces, and lose the first
+  frame before it corrects itself (seen once, in `make test-doppler
+  FREQ_MHZ=5000`, which starts 5027 Hz low: 99 of 100).
+- Frames that arrive after a fade begins are still delivered while the
+  flywheel runs down: one damaged frame and two flywheel frames.
+
+To see what the acquisition block makes of a recording:
+`make bin/debuda_probe && bin/debuda_probe < capture.iq` prints one line per
+window with the verdict, the line strength, the carrier offset and the symbol
+boundary.
 
 ### Channel-rate loopback (simulated)
 
@@ -302,6 +394,8 @@ git submodule add https://github.com/OpenResearchInstitute/opv-cxx-demod.git ext
 |-------|------|-------------|
 | `ChannelReceiver` | High-level **non-coherent** receive chain for one channel (demod + lock + sync + FEC). Feed IQ blocks, get frames. | `process(samples, n, on_frame)`, `set_freq_offset()`, `estimate_offset()` |
 | `MSKDemodulatorAFC` | Non-coherent MSK demod, AFC + early-late timing | `demodulate(samples, n, soft_out)` |
+| `CoherentChannelReceiver` | High-level **coherent** streaming receive chain for one channel (acquisition + demod + four sync hypotheses + FEC). Same shape as `ChannelReceiver`. | `process(samples, n, on_frame)`, `set_nominal_sps()`, `set_acquisition()`, `signal_present()`, `carrier_offset()` |
+| `DeBudaAcquisition` | Finds an MSK signal in raw samples and measures its carrier offset and symbol timing | `push(sample, abs_index, result)`, `configure(sps)` |
 | `CoherentMSKDemodulator` | Coherent (Costas + 2T) front-end, protocol-agnostic | `batch_correlations()` (native rate) / `track_correlations()` (fractional, set via `set_nominal_sps()`), then `combine(Y1,Y2,dec0,dec1)` → both parity streams |
 | `SyncTracker` | Frame sync + parity/polarity resolution | `resolve(dec0,dec1)` → resolved soft; `process(soft, idx)`; `get_state()` |
 | `ViterbiDecoder` / `FrameDecoder` | Soft-decision FEC + frame extraction | `decode(soft, out)` |
@@ -314,9 +408,9 @@ soft symbols come back as `std::vector<double>`.
 `track_correlations()` (or `batch_correlations()`), `combine()` to get the two
 parity streams, `SyncTracker::resolve()` to pick parity/polarity, then drive
 `SyncTracker::process()` and `FrameDecoder::decode()`. (This is exactly what the
-program's `-c` path does — see `src/opv-demod.cpp`.) `ChannelReceiver` itself is
-the non-coherent live chain today; the coherent live wrapper is the in-progress
-work noted above.
+program's `-c` path does — see `src/opv-demod.cpp`.) For a live stream use
+`CoherentChannelReceiver`, which is what the program's `-s -c` path drives;
+`ChannelReceiver` is the non-coherent live chain.
 
 A minimal non-coherent example is in
 [`examples/use_as_library.cpp`](examples/use_as_library.cpp).
@@ -384,6 +478,9 @@ opv-cxx-demod/
 │   ├── opv-modem.cpp     # modem server (self-contained)
 │   └── opv-resample.cpp  # fractional-rate I/Q resampler (pipe filter)
 ├── examples/use_as_library.cpp
+├── tests/                # codec and sync-resolver tests; channel_sim, make_burst,
+│                         #   score_frames and coherent_noise_test.sh (noise before
+│                         #   the burst); debuda_probe
 ├── scripts/              # opv-pluto.sh and helpers
 ├── opv_test/             # over-the-air test of a group of stations
 └── docs/
@@ -397,6 +494,7 @@ make TARGET=pluto   # PlutoSDR   (ARMv7-A Cortex-A9 + NEON)
 make TARGET=a53     # Haifuraiya (ZCU102 A53, aarch64)
 make test           # loopback
 make test-coherent  # coherent decodes as many frames as non-coherent
+make test-coherent-noise   # the same receivers with noise in front of the burst
 make clean
 ```
 

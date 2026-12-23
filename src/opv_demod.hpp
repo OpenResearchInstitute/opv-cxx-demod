@@ -473,7 +473,7 @@ public:
           // gains; set_pll_bandwidth() (called from the driver) still writes them.
           pll_alpha_(0.01),
           pll_beta_(0.001)
-    { recompute_corr_consts(); }
+    { recompute_corr_consts(); default_timing_gains(); }
     
     // Estimate carrier offset from spectrum (coarse AFC) - same as non-coherent
     // ---- iterative radix-2 FFT (in-place, N a power of two) ----
@@ -595,7 +595,11 @@ public:
     // recovered instants -- the SAME quantities the batch path builds -- so the
     // existing Costas + Massey + parity back-end consumes them unchanged.
     // ====================================================================
-    void set_nominal_sps(double sps) { sps_nom_ = sps; recompute_corr_consts(); }
+    void set_nominal_sps(double sps) {
+        sps_nom_ = sps;
+        recompute_corr_consts();
+        if (!timing_gains_set_) default_timing_gains();
+    }
     void set_ted_decim(int d) { ted_decim_ = (d < 1) ? 1 : d; }
     void set_mf_taps(int m)   { mf_taps_ = (m < 0) ? 0 : m; recompute_corr_consts(); }
     int  get_mf_taps() const  { return cc_M_; }
@@ -609,8 +613,41 @@ public:
         double wnT = TWO_PI * BnT;
         alpha_t_ = (2.0 * zeta * wnT) / ted_slope_;
         beta_t_  = (wnT * wnT)        / ted_slope_;
+        timing_gains_set_ = true;
     }
-    void set_timing_gains(double a, double b) { alpha_t_ = a; beta_t_ = b; }
+    void set_timing_gains(double a, double b) { alpha_t_ = a; beta_t_ = b; timing_gains_set_ = true; }
+    double timing_alpha() const { return alpha_t_; }
+    double timing_beta()  const { return beta_t_; }
+
+    // Default timing loop gains, proportional to samples per symbol:
+    //     alpha = 0.0032 * sps      beta = 2.56e-6 * sps
+    // (0.128 and 1.02e-4 at 40 sps; 0.0369 and 2.95e-5 at 11.53 sps).
+    //
+    // These replace fixed gains of 0.06 and 0.0025, which let the integrator
+    // random-walk on noise even while tracking a signal. Measured 21 December
+    // 2026, frames intact out of 276, 300 ms of noise before each burst,
+    // 500 Hz carrier offset, signal-to-noise ratio per sample at 40 sps:
+    //
+    //     gains (alpha, beta)      -4 dB   -6 dB   -8 dB   -9 dB
+    //     0.06,  0.0025  (old)      276     199      70      75
+    //     0.64,  0.00256            276     276     163      76
+    //     0.256, 0.00041            276     276     266     238
+    //     0.128, 0.0001024 (new)    276     276     276     273
+    //
+    // All four tracked a 40 ppm sample clock difference at 12 dB, and the new
+    // gains a 100 ppm one. At 11.53 sps (625 ksps channel), at 1.4, -0.6, -2.6
+    // and -3.6 dB per sample, the old gains delivered 257, 123, 59 and 35 of
+    // 276 and the new ones 276 each time.
+    //
+    // The numbers were chosen by measurement, not from a loop design: this
+    // error detector's response is almost flat within a sample or two of
+    // correct timing (mean error 1e-5 at one sample off and 8e-5 at two, at
+    // 40 sps on a clean signal), so a bandwidth-and-damping calculation from a
+    // fixed slope does not describe it.
+    void default_timing_gains() {
+        alpha_t_ = 0.0032  * sps_nom_;
+        beta_t_  = 2.56e-6 * sps_nom_;
+    }
 
     // Interpolating matched filter: tone correlations over one symbol of length
     // sps_nom_, sampled at MF_M sub-points, continuous-phase reference evaluated
@@ -759,7 +796,12 @@ public:
             // dominant cost toward 1 corr_at/symbol. ted_decim_==1 -> every symbol
             // (bit-exact with the pre-decimation path).
             double adj;
-            if (ted_decim_ <= 1 || (strm_symctr_ % (long)ted_decim_) == 0) {
+            if (!tracking_) {
+                // No signal: do not let the loops chase noise. The early and
+                // late gates are skipped altogether (they only feed the loop),
+                // which also cuts the idle cost to one correlation per symbol.
+                adj = 0.0;
+            } else if (ted_decim_ <= 1 || (strm_symctr_ % (long)ted_decim_) == 0) {
                 std::complex<double> Y1e, Y2e, Y1l, Y2l;
                 corr_at(s, n, pos - EL, Y1e, Y2e);
                 corr_at(s, n, pos + EL, Y1l, Y2l);
@@ -785,7 +827,9 @@ public:
             std::complex<double> y1 = Y1*std::complex<double>(cth1, -sth1);
             std::complex<double> y2 = Y2*std::complex<double>(cth2, -sth2);
             double Xk = y1.imag(), Yvk = y2.imag();
-            if (std::norm(y2) > std::norm(y1)) {
+            if (!tracking_) {
+                // held: phases stay where they are, integrators stay at zero
+            } else if (std::norm(y2) > std::norm(y1)) {
                 double m = std::abs(y2) + 1e-9;
                 double cerr = -(y2.real() * ((y2.imag() < 0) ? -1.0 : 1.0)) / m;
                 cb_cfreq2_ += 2e-4 * cerr;  cb_theta2_ += 0.01 * cerr;
@@ -820,6 +864,53 @@ public:
         consumed = (size_t)keep_from;
         strm_pos_ = pos - (double)consumed;
         strm_abs_base_ += (double)consumed;   // keep tone LO phase continuous across chunks
+    }
+
+    // Loop hold. With tracking off, the timing loop and both Costas loops are
+    // frozen with their integrators at zero, so noise cannot walk them away
+    // from nominal before a signal arrives. Tracking is ON by default, which is
+    // the behaviour this class always had; CoherentChannelReceiver turns it off
+    // while it has no signal.
+    //
+    // Why this matters (measured 19 and 21 December 2026): left running on
+    // noise, the timing integrator random-walks to a large fraction of its
+    // +/-0.05 limit within a few hundred milliseconds. Its time constant is
+    // seconds, so it is still far off when a burst arrives and the receiver
+    // samples the whole burst with a standing timing error.
+    void set_tracking(bool on) {
+        tracking_ = on;
+        if (!on) { strm_tfreq_ = 0.0; cb_cfreq_ = 0.0; cb_cfreq2_ = 0.0; }
+    }
+    bool tracking() const { return tracking_; }
+
+    // Start (or restart) on a signal that DeBudaAcquisition has just found.
+    //   carrier_hz : the signal's carrier offset
+    //   boundary   : a symbol starts at absolute sample == boundary (mod sps)
+    // The tone references are moved onto the carrier, the loops start from
+    // zero, and the next symbol window is slid forward (by less than one
+    // symbol) to start on a symbol boundary. The symbol stream is NOT
+    // continuous across this call, so only call it while no frame is being
+    // collected.
+    void acquire(double carrier_hz, double boundary) {
+        set_freq_offset(-carrier_hz);     // freq_offset_ is the reference correction (= -offset)
+        if (!strm_init_) { strm_pos_ = el_offset_ + 1.0; strm_init_ = true; }
+        double slide = std::fmod(boundary - (strm_abs_base_ + strm_pos_), sps_nom_);
+        if (slide < 0.0) slide += sps_nom_;
+        strm_pos_ += slide;
+        strm_tfreq_ = 0.0;
+        cb_theta_ = 0.0;  cb_cfreq_ = 0.0;
+        cb_theta2_ = 0.0; cb_cfreq2_ = 0.0;
+        cb_have_ = false; cb_have2_ = false;   // 2T pairing restarts after the slide
+        tracking_ = true;
+    }
+
+    // How far the current symbol window is from a boundary reported by
+    // DeBudaAcquisition, in samples, within +/- half a symbol.
+    double timing_offset_from(double boundary) const {
+        double d = std::fmod(strm_abs_base_ + strm_pos_ - boundary, sps_nom_);
+        if (d >  0.5 * sps_nom_) d -= sps_nom_;
+        if (d < -0.5 * sps_nom_) d += sps_nom_;
+        return d;
     }
 
     void reset_stream() {
@@ -880,8 +971,9 @@ private:
     double sps_nom_   = (double)SAMPLES_PER_SYMBOL;  // nominal samples/symbol (40 default)
     double el_offset_ = 0.5;               // early-late spacing, samples
     double ted_slope_ = 0.018;             // measured normalized TED gain (err / sample)
-    double alpha_t_   = 0.06;              // PI proportional gain (model-validated)
-    double beta_t_    = 0.0025;            // PI integral gain
+    double alpha_t_   = 0.128;             // PI proportional gain; see default_timing_gains()
+    double beta_t_    = 1.024e-4;          // PI integral gain
+    bool   timing_gains_set_ = false;      // true once a caller has chosen gains explicitly
 
     // Cached corr_at LO constants (loop-invariant in sps_nom_ and freq_offset_).
     // Refreshed by recompute_corr_consts() from the constructor and the
@@ -914,6 +1006,7 @@ private:
     }
 
     // Streaming (demodulate_stream) state, carried across chunk boundaries.
+    bool   tracking_   = true;             // false = loops held (no signal); see set_tracking()
     bool   strm_init_  = false;            // lazy init of strm_pos_ to EL+1
     long   strm_symctr_ = 0;               // streaming symbol counter (TED decimation phase)
     int    ted_decim_  = 1;                // TED update every Nth symbol (1 = every symbol)
@@ -931,6 +1024,173 @@ private:
     double cb_Yvp_     = 0.0;              // held Yv[k-1] (Im of de-rotated tone-2 corr)
     double cb_e0p_     = 0.0;              // held enc[k-1] for parity 0
     double cb_e1p_     = 0.0;              // held enc[k-1] for parity 1
+};
+
+//------------------------------------------------------------------------------
+// De Buda acquisition: is an MSK signal there, where is its carrier, and where
+// do its symbols start?
+//------------------------------------------------------------------------------
+// Squaring an MSK signal removes the data and leaves two steady spectral lines,
+// at twice the carrier offset plus and minus half the symbol rate (de Buda,
+// 1972). The two lines carry everything acquisition needs:
+//
+//   * both present            -> an MSK signal at our symbol rate is on the air
+//   * where the pair sits     -> twice the carrier offset
+//   * their phase difference  -> the symbol clock (zero at a symbol boundary)
+//
+// Noise has no lines. An unmodulated carrier squares to ONE line, never the
+// pair, so it is not mistaken for a signal. This is the same estimator the
+// batch receiver has always used for its coarse carrier (estimate_offset); the
+// streaming receiver had no coarse carrier estimate and no signal detector at
+// all, and this supplies both.
+//
+// How it is computed. The squared signal is mixed down by -Rs/2 and by +Rs/2
+// (Rs = symbol rate), putting the upper line and the lower line at the SAME
+// frequency, 2*foff, in two separate branches. Each branch is summed in blocks
+// of D samples (a crude low-pass and decimator) and N of those blocks make one
+// window, which gets a Hann taper and an N-point FFT. A signal is declared
+// when the same bin stands clear of the noise floor in BOTH branches. One
+// window is N*D samples: 32768 samples (15.1 ms, 819 symbols) at the native
+// 40 samples per symbol. The cost is one complex square and two complex
+// multiplies per sample plus two small FFTs per window, far less than a
+// full-rate FFT.
+//
+// It is used only while the receiver has no frame lock. Once frames are
+// flowing, the Costas and timing loops own the carrier and the clock.
+//------------------------------------------------------------------------------
+class DeBudaAcquisition {
+public:
+    struct Result {
+        bool   detected     = false;
+        double carrier_hz   = 0.0;   // carrier offset of the signal, Hz
+        double boundary     = 0.0;   // a symbol starts at absolute samples == boundary (mod sps)
+        double strength_db  = 0.0;   // weaker of the two lines, dB over the noise floor
+    };
+
+    DeBudaAcquisition() { configure((double)SAMPLES_PER_SYMBOL); }
+
+    // Set the samples per symbol (40 native, about 11.53 on a 625 ksps channel).
+    void configure(double sps) {
+        sps_   = sps;
+        decim_ = std::max<size_t>(1, (size_t)(sps * 0.8));   // keep ~1.25 Rs after decimation
+        hann_.resize(N);
+        for (size_t i = 0; i < N; ++i)
+            hann_[i] = 0.5 - 0.5 * std::cos(TWO_PI * (double)i / (double)N);
+        up_.assign(N, {0.0, 0.0});
+        dn_.assign(N, {0.0, 0.0});
+        double sn, cs;
+        opv_sincos(PI / sps_, &sn, &cs);
+        step_ = {cs, -sn};                             // mixer advance per sample
+        restart();
+    }
+
+    size_t window_samples() const { return N * decim_; }
+    void   set_max_offset(double hz) { max_offset_hz_ = hz; }
+    void   set_threshold(double ratio) { threshold_ = ratio; }
+
+    // Throw away the window in progress and start a new one at the next sample.
+    void restart() { fill_ = 0; sub_ = 0; acc_up_ = acc_dn_ = {0.0, 0.0}; }
+
+    // Feed one sample; abs_index is its position in the receiver's sample count
+    // (the mixers are referenced to it, so the symbol boundary comes out in the
+    // same count). Returns true when this sample completed a window, with the
+    // verdict in `out`.
+    bool push(const sample_t& s, double abs_index, Result& out) {
+        if (sub_ == 0) {
+            // Seed the half-symbol-rate mixer once per block of D samples and
+            // step it with a complex multiply in between.
+            double sn, cs;
+            opv_sincos(PI * abs_index / sps_, &sn, &cs);
+            mix_ = {cs, -sn};                          // e^{-j*pi*n/sps}
+        }
+        const std::complex<double> sq = s * s;
+        acc_up_ += sq * mix_;                          // upper line -> 2*foff
+        acc_dn_ += sq * std::conj(mix_);               // lower line -> 2*foff
+        mix_ *= step_;
+        if (++sub_ < decim_) return false;
+        sub_ = 0;
+        up_[fill_] = acc_up_ * hann_[fill_];
+        dn_[fill_] = acc_dn_ * hann_[fill_];
+        acc_up_ = acc_dn_ = {0.0, 0.0};
+        if (++fill_ < N) return false;
+        fill_ = 0;
+        out = evaluate();
+        return true;
+    }
+
+private:
+    Result evaluate() {
+        CoherentMSKDemodulator::fft_inplace(up_);
+        CoherentMSKDemodulator::fft_inplace(dn_);
+
+        // Noise floor: median bin power across both branches.
+        std::vector<double> power(2 * N);
+        for (size_t k = 0; k < N; ++k) {
+            power[k]     = std::norm(up_[k]);
+            power[N + k] = std::norm(dn_[k]);
+        }
+        std::vector<double> sorted(power);
+        std::nth_element(sorted.begin(), sorted.begin() + N, sorted.end());
+        const double floor = sorted[N] + 1e-30;
+
+        // Search bins within +/- max offset. A bin is 2*foff, so the span is
+        // twice the carrier range. Score a bin by the WEAKER of its two lines:
+        // a signal has both, a lone carrier or a noise spike has one.
+        const double bin_hz = sps_ * SYMBOL_RATE / (double)(N * decim_);
+        const long   span   = (long)std::ceil(2.0 * max_offset_hz_ / bin_hz);
+        long best_k = 0;
+        double best = -1.0;
+        for (long k = -span; k <= span; ++k) {
+            const size_t i = (size_t)((k + (long)N) % (long)N);
+            const double weaker = std::min(power[i], power[N + i]);
+            if (weaker > best) { best = weaker; best_k = k; }
+        }
+
+        Result r;
+        r.strength_db = 10.0 * std::log10(best / floor + 1e-30);
+        r.detected    = (best >= threshold_ * floor);
+        if (!r.detected) return r;
+
+        // Refine the line position between bins from the two neighbours
+        // (parabola through the summed log powers of both branches).
+        auto pair_db = [&](long k) {
+            const size_t i = (size_t)((k + (long)N) % (long)N);
+            return std::log(power[i] + power[N + i] + 1e-30);
+        };
+        const double a = pair_db(best_k - 1), b = pair_db(best_k), c = pair_db(best_k + 1);
+        const double denom = a - 2.0 * b + c;
+        const double frac  = (denom < 0.0) ? std::clamp(0.5 * (a - c) / denom, -0.5, 0.5) : 0.0;
+        r.carrier_hz = 0.5 * ((double)best_k + frac) * bin_hz;
+
+        // Symbol clock: the phase of (upper line x conj lower line) is
+        // -2*pi*n0/sps, where n0 is the absolute sample at a symbol boundary.
+        const size_t i = (size_t)((best_k + (long)N) % (long)N);
+        const double phi = std::arg(up_[i] * std::conj(dn_[i]));
+        double n0 = -phi * sps_ / TWO_PI;
+        n0 = std::fmod(n0, sps_);
+        if (n0 < 0.0) n0 += sps_;
+        r.boundary = n0;
+        return r;
+    }
+
+    static constexpr size_t N = 1024;      // decimated samples (and FFT bins) per window
+
+    double sps_   = (double)SAMPLES_PER_SYMBOL;
+    size_t decim_ = 32;
+    double max_offset_hz_ = 5000.0;        // same span the batch estimator searches
+    // Both lines must be this many times the median noise bin (16 = 12.0 dB).
+    // Measured 21 December 2026 with tests/debuda_probe.cpp: in 120 s of noise
+    // (7900 windows) the strongest reading was 11.4 dB; on data frames every
+    // window was detected down to 9 dB under the noise per sample, 155 of 161
+    // at 10 dB under, and 102 of 161 at 11 dB under. The preamble reads about
+    // 15 dB stronger than data, because all of its power is in the lines.
+    double threshold_ = 16.0;
+
+    std::vector<double> hann_;
+    std::vector<std::complex<double>> up_, dn_;
+    std::complex<double> acc_up_{0.0, 0.0}, acc_dn_{0.0, 0.0};
+    std::complex<double> mix_{1.0, 0.0}, step_{1.0, 0.0};
+    size_t fill_ = 0, sub_ = 0;
 };
 
 //------------------------------------------------------------------------------
@@ -976,14 +1236,16 @@ public:
     };
     
     // Symbol lock gate: call from main loop with SymbolLockDetector output
-    void set_symbol_lock(bool locked) {
+    // announce=false is for a receiver that runs several trackers side by side
+    // (the coherent one runs four) and reports the event once itself.
+    void set_symbol_lock(bool locked, bool announce = true) {
         if (!symbol_locked_ && locked) {
-            fprintf(stderr, "[sync] Symbol lock acquired — enabling frame sync search\n");
+            if (announce) fprintf(stderr, "[sync] Symbol lock acquired — enabling frame sync search\n");
         } else if (symbol_locked_ && !locked) {
-            fprintf(stderr, "[sync] Symbol lock lost — disabling frame sync search\n");
+            if (announce) fprintf(stderr, "[sync] Symbol lock lost — disabling frame sync search\n");
             // If we lose symbol lock, drop back to HUNTING
             if (state_ != SyncState::HUNTING) {
-                fprintf(stderr, "[sync] Forcing HUNTING (symbol lock lost)\n");
+                if (announce) fprintf(stderr, "[sync] Forcing HUNTING (symbol lock lost)\n");
                 state_ = SyncState::HUNTING;
                 collecting_payload_ = false;
             }
@@ -1392,6 +1654,21 @@ private:
         std::array<uint8_t, FRAME_BITS> bits;
         int metric = vit_.decode_tailbiting(deint, bits);
 
+        // What the metric would be if every received bit were taken at face
+        // value: the distance no decode can avoid, because a soft value that is
+        // not at full scale costs something even when it is right. Summed over
+        // the same wrapped span the decoder walks. See last_correction_cost().
+        int unavoidable = 0;
+        const int W = ViterbiDecoder::WAVA_W;
+        for (int t = 0; t < ViterbiDecoder::WRAP_BITS; ++t) {
+            int src = t - W;
+            if (src < 0)                     src += (int)FRAME_BITS;
+            else if (src >= (int)FRAME_BITS) src -= (int)FRAME_BITS;
+            const int a = deint[src * 2], b = deint[src * 2 + 1];
+            unavoidable += std::min(a, SOFT_MAX - a) + std::min(b, SOFT_MAX - b);
+        }
+        correction_cost_ = metric - unavoidable;
+
         // Pack
         std::array<uint8_t, FRAME_BYTES> packed;
         for (size_t i = 0; i < FRAME_BYTES; ++i) {
@@ -1415,9 +1692,16 @@ private:
     }
 
 public:
+    // Correction cost of the most recent decode: the Viterbi metric minus the
+    // part of it that no decode could have avoided. It is how far the decoder
+    // had to overrule the received bits to reach a valid codeword, each
+    // overruled bit weighted by how confident it had looked. 0 means nothing
+    // was overruled. Reported only; nothing in the receivers uses it yet.
+    int last_correction_cost() const { return correction_cost_; }
 
 private:
     ViterbiDecoder vit_;
+    int correction_cost_ = 0;
 };
 
 inline std::vector<double> SyncTracker::resolve(const std::vector<double>& dec0,
@@ -1673,19 +1957,42 @@ private:
 // ChannelReceiver. The proven non-coherent ChannelReceiver above is UNTOUCHED;
 // coherent does not become the default until it is proven over the air.
 //
-// Three layers, mirroring the HDL's modular split:
+// Four layers, mirroring the HDL's modular split:
+//   (0) acquire   : DeBudaAcquisition watches the raw samples for the two
+//                   spectral lines an MSK signal leaves when squared. Until it
+//                   sees them the receiver is SEARCHING: loops held, no sync
+//                   search. When it does, the demodulator is started on the
+//                   signal's carrier offset and symbol timing. This is the
+//                   coherent receiver's "symbol lock": the sync word is not
+//                   looked for until it is true.
 //   (1) waveform  : CoherentMSKDemodulator streaming front-end (fractional
 //                   timing + Costas + 2T/differential), carried statefully
 //                   across chunks. Emits BOTH parity interpretations (dec0,dec1)
 //                   with no sync-word or polarity decision -- protocol-agnostic.
 //   (2) framing   : FOUR unmodified SyncTrackers fed dec0, -dec0, dec1, -dec1.
 //                   Only the correct parity+polarity hypothesis correlates the
-//                   sync word and locks; the scrambled-parity and inverted-
-//                   polarity streams stay HUNTING on noise. Per-ACQUISITION
-//                   4-fold resolution falls out for free: every burst, the
-//                   matching tracker locks; on silence all drop to HUNTING and
-//                   the next burst re-resolves (just as the radio did via sync).
+//                   sync word and locks. Per-ACQUISITION 4-fold resolution
+//                   falls out for free: every burst, the matching tracker
+//                   locks; at the end all drop to HUNTING and the next burst
+//                   re-resolves (just as the radio did via sync).
 //   (3) fec       : FrameDecoder on whichever hypothesis produced a frame.
+//
+// Receiver states:
+//   SEARCHING  no signal. Loops held at zero, trackers gated off.
+//   ACQUIRED   signal seen, no frame yet. Loops running, trackers hunting.
+//              Two windows in a row without the lines -> SEARCHING.
+//   TRACKING   a hypothesis is committed and frames are flowing. Acquisition
+//              verdicts are ignored. A postamble -> SEARCHING at once. Three
+//              missed sync words -> ACQUIRED (and from there to SEARCHING if
+//              the signal really has gone).
+//
+// What layer (0) fixed (measured 21 December 2026, tests/coherent_noise_test.sh):
+// before it, this receiver worked only when a burst began at the first sample
+// or followed digital silence. With receiver noise in front, which is every
+// burst on the air, the loops had drifted and the four trackers were usually
+// already flywheeling on false sync hits when the real sync word arrived. And
+// with no coarse carrier estimate it lost the start of any burst more than a
+// few hundred hertz off frequency, and all of one 1.9 kHz off.
 //
 // Symbol continuity across chunk boundaries is mandatory for coherent (a dropped
 // symbol flips the (-1)^n parity), so this receiver buffers the leftover sample
@@ -1703,14 +2010,11 @@ public:
 
     CoherentChannelReceiver() {
         demod_.reset_stream();
-        // First cut: let all four hypotheses search. The sync-word threshold
-        // (8:1 PSLR pattern) guards against false locks on noise; SymbolLock
-        // gating is a later refinement.
-        for (auto& t : trk_) t.set_symbol_lock(true);
+        set_acquisition(true);
     }
 
     // --- configuration passthrough ---
-    void   set_nominal_sps(double sps)      { demod_.set_nominal_sps(sps); }
+    void   set_nominal_sps(double sps)      { demod_.set_nominal_sps(sps); acq_.configure(sps); }
     double get_nominal_sps() const          { return demod_.get_nominal_sps(); }
     void   set_freq_offset(double hz)       { demod_.set_freq_offset(hz); }
     double get_freq_offset() const          { return demod_.get_freq_offset(); }
@@ -1720,17 +2024,121 @@ public:
     void   set_mf_taps(int m)               { demod_.set_mf_taps(m); }
     int    get_mf_taps() const              { return demod_.get_mf_taps(); }
 
+    // Acquisition (layer 0) is ON by default. Turning it off gives the receiver
+    // as it was before 21 December 2026: loops always running, all four
+    // trackers always searching, no carrier estimate. It is kept for A/B
+    // comparison on recordings, not as a way to run a station.
+    void set_acquisition(bool on) {
+        acq_enabled_ = on;
+        acq_.restart();
+        signal_ = !on;
+        misses_ = 0;
+        settle_ = 0;
+        for (auto& t : trk_) t.set_symbol_lock(!on, /*announce=*/false);
+        demod_.set_tracking(!on);
+    }
+    void set_acquisition_max_offset(double hz) { acq_.set_max_offset(hz); }
+    void set_acquisition_settle(int symbols)   { settle_symbols_ = symbols; }
+    void set_acquisition_quiet(bool q)         { acq_quiet_ = q; }
+
     // --- status accessors ---
     SyncState sync_state()    const { return trk_[committed_ >= 0 ? committed_ : 0].get_state(); }
     int       locked_hyp()    const { return committed_; }
     size_t    total_symbols() const { return total_symbols_; }
+    bool      signal_present() const { return signal_; }
+    double    carrier_offset() const { return -demod_.get_freq_offset(); }   // Hz, last acquisition
+    int       acquisitions()  const { return acquisitions_; }
 
     // Streaming entry point. Buffers the leftover sample tail internally so the
     // symbol stream is continuous across calls; emits each frame the instant it
-    // completes. gate is accepted for interface symmetry with ChannelReceiver
-    // (unused in this first cut -- all hypotheses search unconditionally).
+    // completes. gate is accepted for interface symmetry with ChannelReceiver.
+    //
+    // The block is cut at acquisition-window boundaries so that a verdict takes
+    // effect on the same sample whatever block size the caller uses.
     template <class OnFrame>
     void process(const sample_t* samples, size_t n, OnFrame&& on_frame, bool /*gate*/ = true) {
+        if (!acq_enabled_) {
+            demod_block(samples, n, on_frame);
+            samples_in_ += n;
+            return;
+        }
+        size_t start = 0;
+        for (size_t i = 0; i < n; ++i) {
+            DeBudaAcquisition::Result verdict;
+            if (!acq_.push(samples[i], (double)(samples_in_ + i), verdict)) continue;
+            demod_block(samples + start, i + 1 - start, on_frame);   // up to the window's last sample
+            start = i + 1;
+            on_window(verdict);
+        }
+        if (start < n) demod_block(samples + start, n - start, on_frame);
+        samples_in_ += n;
+    }
+
+    double frontend_secs() const { return t_frontend_; }   // demodulate_stream (corr_at + Costas + 2T)
+    double framing_secs()  const { return t_framing_;  }    // 4 trackers + FEC decode
+    void   set_soft_dump(std::FILE* f, double scale = 2000.0) { soft_dump_ = f; soft_dump_scale_ = scale; }
+
+    std::vector<Frame> process(const sample_t* samples, size_t n, bool gate = true) {
+        std::vector<Frame> frames;
+        process(samples, n, [&frames](const Frame& f){ frames.push_back(f); }, gate);
+        return frames;
+    }
+
+private:
+    // One acquisition window has ended; act on its verdict.
+    void on_window(const DeBudaAcquisition::Result& v) {
+        if (committed_ >= 0) { misses_ = 0; return; }   // TRACKING: the loops own it
+
+        if (v.detected) {
+            misses_ = 0;
+            // A tracker that is LOCKED is collecting a frame. Moving the symbol
+            // clock under it would break that frame, so leave it alone.
+            for (const auto& t : trk_)
+                if (t.get_state() == SyncState::LOCKED) return;
+            // Already on this signal? Then do not disturb the loops: restarting
+            // them costs a few hundred symbols of carrier settling, and the
+            // preamble is only 2168 symbols long.
+            if (signal_ &&
+                std::fabs(v.carrier_hz - carrier_offset()) <= ACQ_REJAM_HZ &&
+                std::fabs(demod_.timing_offset_from(v.boundary)) <= get_nominal_sps() * ACQ_REJAM_SYMBOLS)
+                return;
+            demod_.acquire(v.carrier_hz, v.boundary);
+            acquisitions_++;
+            signal_ = true;
+            // Give the Costas loops time to settle before looking for the sync
+            // word, and let the trackers' 24-symbol windows fill with symbols
+            // from after the restart. Searching straight away, on the loop
+            // transient, can false-lock the very tracker that has to catch the
+            // real sync word, and a locked tracker is deaf for three frames.
+            settle_ = settle_symbols_;
+            for (auto& t : trk_) t.set_symbol_lock(settle_ <= 0, /*announce=*/false);
+            if (!acq_quiet_)
+                fprintf(stderr, "[acq] MSK signal found: carrier %+.0f Hz, lines %.0f dB over noise\n",
+                        v.carrier_hz, v.strength_db);
+        } else if (signal_ && ++misses_ >= ACQ_MISS_LIMIT) {
+            to_searching("signal gone");
+        }
+    }
+
+    // Back to SEARCHING: loops held, trackers gated off and reset.
+    void to_searching(const char* why) {
+        committed_ = -1;
+        misses_    = 0;
+        if (!acq_enabled_) {                 // old behaviour: trackers just start over
+            for (auto& t : trk_) t.force_reset();
+            return;
+        }
+        signal_ = false;
+        settle_ = 0;
+        for (auto& t : trk_) { t.force_reset(); t.set_symbol_lock(false, /*announce=*/false); }
+        demod_.set_tracking(false);
+        acq_.restart();                      // next window starts clean, after this event
+        if (!acq_quiet_) fprintf(stderr, "[acq] searching (%s)\n", why);
+    }
+
+    // Demodulate, frame and decode one run of samples.
+    template <class OnFrame>
+    void demod_block(const sample_t* samples, size_t n, OnFrame&& on_frame) {
         // buf = leftover tail ++ new samples
         std::vector<sample_t> buf;
         buf.reserve(leftover_.size() + n);
@@ -1748,6 +2156,8 @@ public:
         const size_t nsym = std::min(dec0.size(), dec1.size());
         for (size_t i = 0; i < nsym; ++i) {
             const double soft[4] = { dec0[i], -dec0[i], dec1[i], -dec1[i] };
+            if (settle_ > 0 && --settle_ == 0)      // loops settled: start the sync search
+                for (auto& t : trk_) t.set_symbol_lock(true, /*announce=*/false);
             if (soft_dump_) {                       // tap: emit a fabric-like single soft stream
                 int v = (int)std::lround(dec0[i] * soft_dump_scale_);
                 int16_t s16 = (int16_t)std::clamp(v, -32768, 32767);
@@ -1783,6 +2193,10 @@ public:
                     if (metric <= COMMIT_METRIC_MAX) {
                         committed_ = h;
                         on_frame(static_cast<const Frame&>(f));
+                        if (PostambleRecognizer::is_a_postamble(f.bytes)) {
+                            to_searching("postamble");
+                            break;
+                        }
                     }
                     // else: wrong hypothesis -- suppress.
                 } else if (h == committed_) {
@@ -1793,17 +2207,22 @@ public:
                         // Delivered above; now end the transmission. Every
                         // hypothesis starts over and the next burst
                         // re-resolves from scratch.
-                        for (auto& t : trk_) t.force_reset();
-                        committed_ = -1;
+                        to_searching("postamble");
                         break;
                     }
                 }
             }
             // Release the commitment when the committed hypothesis loses lock
-            // (silence / end of burst). The next burst re-resolves from scratch --
-            // per-ACQUISITION resolution, exactly as the radio did via sync.
-            if (committed_ >= 0 && trk_[committed_].get_state() == SyncState::HUNTING)
+            // (three missed sync words: a fade, or the end of a burst whose
+            // postamble was not heard). The other trackers keep whatever they
+            // have, so a signal that is still there re-resolves on its next
+            // sync word; if it has gone, two empty acquisition windows send the
+            // receiver back to SEARCHING.
+            if (committed_ >= 0 && trk_[committed_].get_state() == SyncState::HUNTING) {
                 committed_ = -1;
+                misses_    = 0;
+                acq_.restart();
+            }
         }
         auto _t2 = std::chrono::steady_clock::now();
         t_frontend_ += std::chrono::duration<double>(_t1 - _t0).count();
@@ -1811,27 +2230,39 @@ public:
         total_symbols_ += nsym;
     }
 
-    double frontend_secs() const { return t_frontend_; }   // demodulate_stream (corr_at + Costas + 2T)
-    double framing_secs()  const { return t_framing_;  }    // 4 trackers + FEC decode
-    void   set_soft_dump(std::FILE* f, double scale = 2000.0) { soft_dump_ = f; soft_dump_scale_ = scale; }
-
-    std::vector<Frame> process(const sample_t* samples, size_t n, bool gate = true) {
-        std::vector<Frame> frames;
-        process(samples, n, [&frames](const Frame& f){ frames.push_back(f); }, gate);
-        return frames;
-    }
-
-private:
     // FEC-metric ceiling for committing to a hypothesis. Far above a valid decode
     // (0..few) and far below forced garbage (~ENCODED_BITS); scales with frame size.
     static constexpr int COMMIT_METRIC_MAX = (int)(ENCODED_BITS / 2);
 
+    // Acquisition windows without the lines before an uncommitted receiver
+    // gives up on a signal (2 windows = 30 ms at the native rate).
+    static constexpr int    ACQ_MISS_LIMIT    = 2;
+    // While hunting on a signal, a later window restarts the loops only if it
+    // disagrees with what is in use by more than this. The Costas loop pulls in
+    // a residual of this size by itself; the timing loop likewise.
+    static constexpr double ACQ_REJAM_HZ      = 60.0;
+    static constexpr double ACQ_REJAM_SYMBOLS = 0.125;   // one eighth of a symbol
+
     CoherentMSKDemodulator demod_;
+    DeBudaAcquisition      acq_;
     SyncTracker            trk_[4];          // dec0+, dec0-, dec1+, dec1-
     FrameDecoder           fdec_;
     std::vector<sample_t>  leftover_;        // un-consumed sample tail (symbol continuity)
+    size_t                 samples_in_    = 0;    // samples accepted so far (absolute index of the next)
     size_t                 total_symbols_ = 0;
     int                    committed_     = -1;   // resolved hypothesis (-1 = re-resolving)
+    bool                   acq_enabled_   = true;
+    bool                   acq_quiet_     = false;
+    bool                   signal_        = false; // acquisition says an MSK signal is present
+    int                    misses_        = 0;    // consecutive windows without the lines
+    // Symbols to wait after an acquisition before the sync search starts (256 =
+    // 4.7 ms). Measured 21 December 2026, 30 strong-signal runs at each rate:
+    // with no wait, one run at 625 ksps lost its first three frames to a false
+    // sync lock 22 symbols after the restart; with 128, 256, 512 or 1024 none
+    // did. No run at 40 samples per symbol was affected either way.
+    int                    settle_symbols_ = 256;
+    int                    settle_        = 0;    // symbols left to wait (0 = searching)
+    int                    acquisitions_  = 0;    // times the loops were (re)started on a signal
     double                 t_frontend_    = 0.0;  // instrumentation: front-end seconds
     double                 t_framing_     = 0.0;  // instrumentation: framing+decode seconds
     std::FILE*             soft_dump_     = nullptr;  // optional: tap dec0 as int16 soft stream
