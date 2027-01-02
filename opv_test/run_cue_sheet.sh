@@ -15,11 +15,16 @@
 #   results.csv         sent against heard, from score_run.py
 #
 # The script refuses to start if LABEL has been used before (here, or in the
-# file names on any station), or if a robot or an observer is already running
-# on any station. A station whose robot stops with an error, for example
+# file names on any station), if a robot or an observer is already running
+# on any station, or if any part of a station's modem is not running. A station whose robot stops with an error, for example
 # because the sheet has no cues for it, is reported and left out of the "sent"
 # side of the scoring; it is still scored as a listener. If it is interrupted (Ctrl+C),
 # it stops the robots and observers it started before it exits.
+#
+# History (22 December 2026, evening): opv-a lost its sample streams to the
+# PlutoSDR in the middle of a run and was off the air for the rest of it,
+# while its robot went on reporting every cue as sent. The script now checks
+# that every part of each station's modem is running, before and after a run.
 #
 # History (22 December 2026, later the same day): a run reused a label whose
 # folder here had been moved away. The sheet had no cues for one station, so
@@ -54,6 +59,15 @@ observer_pattern='[o]bserver.py'
 # Robots and observers still running on station $1, one per line.
 running_on() {
     ssh "$(host $1)" "pgrep -af '$robot_pattern|$observer_pattern'"
+}
+
+# The parts of station $1's modem that are NOT running, one per line. A whole
+# modem is iio_readdev, iio_writedev, opv-demod and two copies of opv-modem
+# (one transmitting, one receiving). The names are matched exactly, so the
+# command that carries this check does not count itself.
+modem_parts_missing_on() {
+    ssh "$(host $1)" 'for part in iio_readdev iio_writedev opv-demod; do pgrep -x $part > /dev/null || echo $part; done
+                      [ "$(pgrep -xc opv-modem)" -eq 2 ] || echo "opv-modem (there should be two: transmit and receive)"'
 }
 
 # Ask the robots and observers on station $1 to stop. The interrupt signal
@@ -106,6 +120,12 @@ for s in $stations; do
     if [ -n "$busy" ]; then
         echo "STOPPED: opv-$s already has a robot or an observer running:"
         echo "$busy"
+        problems=1
+    fi
+    missing=$(modem_parts_missing_on $s)
+    if [ -n "$missing" ]; then
+        echo "STOPPED: the modem on opv-$s is not all running. Missing:"
+        echo "$missing" | sed 's/^/    /'
         problems=1
     fi
     if ! ssh "$(host $s)" "test -f ~/${modem_log[$s]}"; then
@@ -183,6 +203,16 @@ for s in $stations; do
     if [ -n "$left" ]; then
         echo "WARNING: still running on opv-$s after the run (stop with $0 --stop):"
         echo "$left"
+    fi
+done
+
+# A modem that lost a part during the run leaves a hole in the results that
+# looks like bad reception. Say so here, where the scores are about to print.
+for s in $stations; do
+    missing=$(modem_parts_missing_on $s)
+    if [ -n "$missing" ]; then
+        echo "WARNING: the modem on opv-$s lost a part DURING this run. Do not trust opv-$s's results. Missing:"
+        echo "$missing" | sed 's/^/    /'
     fi
 done
 

@@ -300,7 +300,7 @@ cleanup() {
     fi
     
     echo "✓ Stopped"
-    exit 0
+    exit "${EXIT_STATUS:-0}"    # 1 if a part stopped by itself, 0 for Ctrl+C
 }
 
 trap cleanup SIGINT SIGTERM
@@ -448,8 +448,29 @@ echo "  ✓ Transceiver running - Press Ctrl+C to stop"
 echo "═══════════════════════════════════════════════════════════════════"
 echo ""
 
-# Wait for any child to exit (or Ctrl+C)
-wait
+# Every part started above is meant to run until this script is stopped. So
+# wait until any ONE of them stops (Ctrl+C goes to cleanup through the trap
+# and never reaches the lines below).
+#
+# History (22 December 2026): this was a plain "wait", which returns only when
+# ALL the parts have stopped. Twice a station lost its sample streams to the
+# PlutoSDR while the transmit modem lived on, and the script sat here saying
+# nothing: the station was off the air with Interlocutor still keying it.
+wait -n "$IIO_TX_PID" "$TX_PID" "$RX_PID" || true
+sleep 1     # parts usually fall together; give the others time to show it
 
-# If we get here without Ctrl+C, clean up
+echo ""
+echo "═══════════════════════════════════════════════════════════════════"
+echo "  ✗ A PART OF THE TRANSCEIVER HAS STOPPED  ($(date '+%Y-%m-%d %H:%M:%S'))"
+echo "    This station is OFF THE AIR. Stopping the rest."
+kill -0 "$IIO_TX_PID" 2>/dev/null || echo "    stopped: samples to the PlutoSDR (iio_writedev)"
+kill -0 "$TX_PID"     2>/dev/null || echo "    stopped: transmit modem (opv-modem -t)"
+kill -0 "$RX_PID"     2>/dev/null || echo "    stopped: receive chain (iio_readdev into opv-modem -R)"
+echo "═══════════════════════════════════════════════════════════════════"
+
+EXIT_STATUS=1
+# Some parts are already gone, so some of the "kill" commands in cleanup will
+# fail. With "set -e" still on, the first such failure would end the script
+# before it switched the transmitter off.
+set +e
 cleanup
