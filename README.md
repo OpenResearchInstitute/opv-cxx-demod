@@ -182,8 +182,10 @@ Usage: bin/opv-demod [options] < input.iq
   -R <rate>     Channelized input rate in Hz -> fractional-timing front-end
                 (e.g. -R 625000 for a 625 ksps channel; coherent only)
   -s            Streaming mode (real-time from radio). With -c: streaming coherent
-  -A            With -s -c: turn OFF signal acquisition, giving the coherent
-                receiver as it was before 21 Dec 2026 (for comparison only)
+  -A            With -s: turn OFF the MSK signal detector, for comparison only.
+                With -c that is the coherent receiver as it was before
+                21 Dec 2026; without, the non-coherent receiver as it was
+                before 1 Jan 2027, which takes symbol lock on a bare carrier
   -r            Raw output (134-byte frames to stdout)
   -p <hz>       PLL bandwidth (default 50, coherent only)
   -a <bw>       AFC bandwidth alpha (default 0.001, non-coherent)
@@ -332,6 +334,103 @@ To see what the acquisition block makes of a recording:
 window with the verdict, the line strength, the carrier offset and the symbol
 boundary.
 
+### Symbol lock needs an MSK signal (both streaming receivers)
+
+The non-coherent receiver's symbol-lock test is that early and late energy are
+equal. A steady tone passes that perfectly, so the receiver used to take
+symbol lock on any bare carrier: a transmitter keyed up before its preamble or
+after its postamble, or any other tone in the channel. With symbol lock it
+searched for the sync word in noise, found chance matches, and delivered
+garbage frames; and its frequency tracker, which reads a carrier as an error
+of a quarter of the symbol rate, ran to its limit in about 3 ms.
+
+`ChannelReceiver` now asks `DeBudaAcquisition` the question the timing test
+cannot answer: is an MSK signal there? While the receiver is HUNTING:
+
+- symbol lock is never taken without the two spectral lines, and one that is
+  held is given up when they go;
+- the sync-word search and the frequency and clock tracking wait for it;
+- when a signal is first seen, the frequency tracker starts on the detector's
+  carrier estimate, and the demodulator starts on a symbol boundary, which
+  the detector also knows (from the phase between its two lines);
+- the frequency tracker does not move at all before the first signal. It
+  reads 0.0 Hz in the status line until then. (It used to be set from an
+  "estimate" of the first block after start-up, which on a live station is
+  noise, and the first block was tracked whatever it held.)
+
+Once a sync word has been found the gate steps aside. Frame lock, the flywheel
+through fades and the return to HUNTING are as they were, and no state was
+added to the sync state machine.
+
+The last point in the list turned out to matter most. On the bench, between
+one transmission in eighty (nothing before it but noise) and one in thirteen
+(a strong carrier before it) lost its first frames, and once all of them, with
+the sync word found every time and the payload undecodable. Started on the
+boundary, none did, in 480 transmissions. The explanation that fits, though
+the timing itself was not measured: the timing loop's error signal is zero at
+the right timing and also half a symbol away from it, the preamble gives the
+loop nothing to choose between them, and a loop that starts near the wrong
+zero creeps away from it slowly.
+
+The two lines do not depend on the preamble. They are there for any data,
+which is what lets a receiver join a transmission already in progress.
+
+Bench results (`make test-coherent-noise MODE=full FLAGS="-s"`, and the same
+with `-A` for the receiver as it was; 1 January 2027; synthetic signals):
+
+| Case | Before | Now |
+|---|---|---|
+| Carrier alone, 10 dB under the noise, 20 s | 224 frames | 0 |
+| Carrier alone, level with the noise, 20 s | 3 frames | 0 |
+| Carrier alone, 20 and 40 dB over the noise | 0 | 0 |
+| One-frame messages with a carrier 100 ms before and 280 ms after | 1077 of 1080, 34 garbage | 1080, 0 garbage |
+| The same, carrier as strong as the signal | 1044 of 1080, 51 garbage | 1080, 0 garbage |
+| Transmission 1900 Hz high | 414 of 460, 45 garbage | 460, 0 garbage |
+| Signal 6 dB under the noise | 446 of 460, 11 garbage | 460, 0 garbage |
+| Signal 8 dB under the noise | 304 of 460, 152 garbage | 397, 63 garbage |
+| Joining 1.5 s into a transmission with no preamble | 88 of 88 | 88 of 88 |
+| Steady carrier 2 kHz away, as strong as the signal | 400 of 460 | 321 of 460 |
+
+Over 160 one-frame transmissions in each of three cases (no carrier; carrier
+before and after; strong carrier, 1500 Hz low), frames decoded with a Viterbi
+metric over 1072: 91, 206 and 338 of 4320 before; none now.
+
+What it does not do, and costs:
+
+- The last row of the table is worse than before. With a steady carrier as
+  strong as the signal the timing test itself is marginal, and lock taken
+  after the signal arrives is less lucky than lock already sitting on the
+  carrier. Both are poor. Not investigated.
+- Processor time for the non-coherent receiver is up about 16% (5.7 s against
+  4.9 s for 60 s of input on the development machine). Not yet measured on a
+  Raspberry Pi 4.
+- The signal has to be within 5 kHz of centre to be seen.
+
+Over the air (four Raspberry Pi 4 and PlutoSDR stations in one room, 431 MHz,
+1 January 2027):
+
+- A deliberate bare carrier at the strength of a normal transmission, two
+  minutes: the receiver as it was took symbol lock on it; this one did not.
+- Three cue sheet runs with one station on each receiver, swapping which
+  station had which: this receiver took 57 or 58 symbol locks for 53 or 54
+  real signals each time; the receiver as it was took 66, 85 and 116. Only
+  the old one passed a phantom station identifier up to the host.
+- One 150 second recording of the air played through both, so the input was
+  identical: 2880 frames with a right identifier against 2865, no garbage
+  frames between transmissions against 4, 65 damaged frames inside
+  transmissions against 79, and 23 symbol locks for 23 signals against 34.
+
+Not shown over the air: a carrier down near the noise, which is where the
+bench says the old receiver delivers garbage frames.
+
+The coherent receiver has had this gate since 21 December 2026 and the same
+test shows it: no frames from a carrier alone at any level. It has a separate
+weakness with a steady carrier UNDER a signal: one only 6 dB weaker than the
+signal lifts the Viterbi metric past the 1072 limit for committing to a
+transmission, and nothing is delivered, though the frames decode with no
+errors to correct. The non-coherent receiver has no such limit and decodes
+there. That limit is an open decision.
+
 ### Channel-rate loopback (simulated)
 
 Real FEC frames, resampled to a 625 ksps channel, decoded by the coherent
@@ -392,7 +491,7 @@ git submodule add https://github.com/OpenResearchInstitute/opv-cxx-demod.git ext
 
 | Class | Role | Key methods |
 |-------|------|-------------|
-| `ChannelReceiver` | High-level **non-coherent** receive chain for one channel (demod + lock + sync + FEC). Feed IQ blocks, get frames. | `process(samples, n, on_frame)`, `set_freq_offset()`, `estimate_offset()` |
+| `ChannelReceiver` | High-level **non-coherent** receive chain for one channel (signal detector + demod + lock + sync + FEC). Feed IQ blocks, get frames. | `process(samples, n, on_frame)`, `set_freq_offset()`, `estimate_offset()`, `set_acquisition()`, `signal_present()` |
 | `MSKDemodulatorAFC` | Non-coherent MSK demod, AFC + early-late timing | `demodulate(samples, n, soft_out)` |
 | `CoherentChannelReceiver` | High-level **coherent** streaming receive chain for one channel (acquisition + demod + four sync hypotheses + FEC). Same shape as `ChannelReceiver`. | `process(samples, n, on_frame)`, `set_nominal_sps()`, `set_acquisition()`, `signal_present()`, `carrier_offset()` |
 | `DeBudaAcquisition` | Finds an MSK signal in raw samples and measures its carrier offset and symbol timing | `push(sample, abs_index, result)`, `configure(sps)` |

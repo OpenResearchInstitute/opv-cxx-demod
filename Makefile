@@ -147,7 +147,10 @@ test-coherent: all
 #   make test-coherent-noise                  # streaming coherent, quick
 #   make test-coherent-noise MODE=full        # 10 runs per row, 2 minutes of noise
 #   make test-coherent-noise FLAGS="-s"       # the non-coherent receiver
+#   make test-coherent-noise FLAGS="-s -A"    # non-coherent as it was before 1 Jan 2027 (fails on carriers)
 #   make test-coherent-noise FLAGS="-s -c -A" # coherent as it was before 21 Dec 2026 (fails)
+# The test also covers bare carriers (alone, and before and after a
+# transmission) and joining a transmission in progress with no preamble.
 MODE  ?= quick
 FLAGS ?= -s -c
 $(BINDIR)/channel_sim: tests/channel_sim.cpp | $(BINDIR)

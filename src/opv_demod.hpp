@@ -128,7 +128,13 @@ public:
 
     // Call once per symbol with the raw TED output from the demodulator.
     // Returns true when symbol timing is considered locked.
-    bool update(double ted) {
+    //
+    // may_take_lock: the timing test alone cannot tell a signal from a bare
+    // carrier (a steady tone has equal early and late energy, which reads as
+    // perfect timing). A caller that knows whether an MSK signal is present
+    // passes that here, and lock is then never TAKEN without one. Holding a
+    // lock already taken does not depend on it.
+    bool update(double ted, bool may_take_lock = true) {
         double mag = std::abs(ted);
 
         // Subtract oldest value, add newest
@@ -140,7 +146,7 @@ public:
 
         double avg = sum_ / count_;
 
-        if (!locked_ && count_ >= WINDOW && avg < LOCK_THRESH) {
+        if (!locked_ && may_take_lock && count_ >= WINDOW && avg < LOCK_THRESH) {
             locked_ = true;
             fprintf(stderr, "[sym_lock] LOCKED  (avg |TED| = %.3f)\n", avg);
         } else if (locked_ && avg > UNLOCK_THRESH) {
@@ -153,6 +159,14 @@ public:
 
     bool is_locked() const { return locked_; }
     void reset() { sum_ = 0; count_ = 0; idx_ = 0; locked_ = false; buf_ = {}; }
+
+    // Give up a lock for a reason other than the timing test, keeping the
+    // running average so the next lock is not delayed by a refill.
+    void drop(const char* why) {
+        if (!locked_) return;
+        locked_ = false;
+        fprintf(stderr, "[sym_lock] UNLOCKED (%s)\n", why);
+    }
 
 private:
     std::array<double, WINDOW> buf_;
@@ -432,6 +446,17 @@ public:
     double get_last_ted() const { return last_ted_; }
     void set_afc_bandwidth(double alpha) { afc_alpha_ = alpha; }
     void set_tracking_enabled(bool en) { tracking_enabled_ = en; }
+    // Forget the clock-rate estimate. While tracking is off the estimate is
+    // frozen but still applied to every symbol, so a value left over from the
+    // last transmission keeps walking the timing, and the next transmission
+    // starts from wherever that led. Stations' clocks differ by parts per
+    // million; the leftover values seen were a hundred times that, which is
+    // loop noise and not a measurement worth keeping.
+    void restart_timing() { timing_freq_ = 0.0; }
+    // Where, within the first sample of the next block, the next symbol starts
+    // (0 to 1). Used with a block that the caller has cut to start on a symbol
+    // boundary it knows from elsewhere (DeBudaAcquisition).
+    void set_timing_phase(double fraction_of_a_sample) { mu_ = fraction_of_a_sample; }
     size_t get_leftover() const { return leftover_samples_; }
 
 private:
@@ -1873,6 +1898,35 @@ public:
 
     ChannelReceiver() = default;
 
+    // --- "is an MSK signal there?" ---------------------------------------------
+    // Symbol lock alone cannot tell a signal from a bare carrier: its test is
+    // that early and late energy are equal, and a steady tone passes that
+    // perfectly. So while the receiver is HUNTING, symbol lock is only believed
+    // when DeBudaAcquisition also sees the two spectral lines of an MSK signal.
+    // A carrier squares to one line and never opens this gate.
+    //
+    // What the gate holds back while it is closed: the sync-word search, and
+    // the frequency and clock tracking. The second matters as much as the
+    // first. On a carrier the frequency tracker measures an error of a quarter
+    // of the symbol rate on every symbol and runs to its limit in about 3 ms,
+    // which cost the first frames of transmissions that followed 100 ms of
+    // lead-in carrier (measured over the air, 20 December 2026).
+    //
+    // When a signal is first seen, the frequency tracker is started on the
+    // detector's carrier estimate instead of wherever it was left.
+    //
+    // Once a sync word has been found the gate steps aside: frame lock, the
+    // flywheel through fades and the return to HUNTING are exactly as before.
+    // No state was added to the sync state machine.
+    //
+    // set_acquisition(false) gives the receiver as it was before 1 January 2027,
+    // for comparison (opv-demod -A).
+    void set_acquisition(bool on)       { acquisition_ = on; }
+    void set_acquisition_quiet(bool q)  { acq_quiet_ = q; }
+    bool signal_present() const         { return signal_present_; }
+    size_t acquisitions() const         { return acquisitions_; }
+    double carrier_offset() const       { return signal_hz_; }
+
     // --- configuration passthrough (callers need not reach into the demod) ---
     void   set_freq_offset(double hz)      { demod_.set_freq_offset(hz); }
     double get_freq_offset() const         { return demod_.get_freq_offset(); }
@@ -1897,13 +1951,126 @@ public:
     // flush of leftover samples.
     template <class OnFrame>
     void process(const sample_t* samples, size_t n, OnFrame&& on_frame, bool gate = true) {
+        if (!gate || !acquisition_) {
+            demodulate_and_frame(samples, n, on_frame, gate);
+            return;
+        }
+
+        // The demodulator is built with its tracking switched on, and the
+        // switch only takes effect a block later. Without this, the very first
+        // block after start-up is tracked whatever it holds. On a station
+        // started while a carrier was on the air, that one block ran the
+        // frequency tracker to its limit (seen on opv-c, 1 January 2027).
+        if (!started_) {
+            demod_.set_tracking_enabled(false);
+            started_ = true;
+        }
+
+        // Look for an MSK signal in the samples of this block. The caller hands
+        // back the last few samples of the previous block (get_leftover()), and
+        // the detector must not see those twice.
+        size_t signal_first_seen_at = n;      // sample in this block; n = not in this block
+        const bool was_present = signal_present_;
+        // Position of samples[0] in the count the detector uses.
+        const double block_starts_at = (double)samples_seen_ - (double)std::min(repeated_samples_, n);
+        for (size_t k = std::min(repeated_samples_, n); k < n; ++k) {
+            DeBudaAcquisition::Result verdict;
+            if (acq_.push(samples[k], (double)samples_seen_, verdict)) {
+                note_verdict(verdict);
+                if (!was_present && signal_present_ && signal_first_seen_at == n)
+                    signal_first_seen_at = k + 1;
+            }
+            ++samples_seen_;
+        }
+
+        const bool hunting = (tracker_.get_state() == SyncState::HUNTING);
+        if (signal_first_seen_at < n && hunting) {
+            // A signal appeared part way through this block. Treat the samples
+            // before that point as "no signal" and the rest as "signal", so the
+            // tracking loops start at the moment it was seen and not up to a
+            // whole block later (or earlier, on whatever came before it).
+            signal_present_ = false;
+            demodulate_and_frame(samples, signal_first_seen_at, on_frame, true);
+
+            signal_present_ = true;
+            if (std::abs(signal_hz_ - demod_.get_freq_offset()) > RESEED_HZ)
+                demod_.set_freq_offset(signal_hz_);
+            demod_.set_tracking_enabled(sym_lock_.is_locked());
+            demod_.restart_timing();
+            // The demodulator did not use the last few samples of the first
+            // part; they go at the front of the second, as between blocks.
+            const size_t back = std::min(demod_.get_leftover(), signal_first_seen_at);
+            size_t start = signal_first_seen_at - back;
+
+            // Start the second part ON a symbol boundary. The detector knows
+            // where the boundaries are, from the phase between its two lines.
+            //
+            // Measured on the bench, 1 January 2027: left to start anywhere,
+            // between one transmission in eighty (noise before it) and one in
+            // thirteen (a strong carrier before it) lost its first frames, and
+            // once all 27, with the sync word found each time and the payload
+            // undecodable. Started on the boundary: none in 480.
+            //
+            // The explanation that fits (the timing itself was not measured):
+            // the timing loop's error signal is zero at the right timing and
+            // also half a symbol away, the preamble gives the loop nothing to
+            // choose between them, and a loop that starts near the wrong zero
+            // creeps away from it slowly.
+            double slide = std::fmod(signal_boundary_ - (block_starts_at + (double)start),
+                                     (double)SAMPLES_PER_SYMBOL);
+            if (slide < 0.0) slide += (double)SAMPLES_PER_SYMBOL;
+            const size_t whole_samples = (size_t)slide;
+            if (start + whole_samples + 2 * SAMPLES_PER_SYMBOL < n) {
+                start += whole_samples;
+                demod_.set_timing_phase(slide - (double)whole_samples);
+            }
+            demodulate_and_frame(samples + start, n - start, on_frame, true);
+        } else {
+            demodulate_and_frame(samples, n, on_frame, true);
+        }
+        repeated_samples_ = demod_.get_leftover();
+    }
+
+private:
+    // One detector window has finished.
+    void note_verdict(const DeBudaAcquisition::Result& verdict) {
+        if (verdict.detected) {
+            windows_without_signal_ = 0;
+            if (!signal_present_) {
+                signal_present_ = true;
+                signal_hz_ = verdict.carrier_hz;
+                signal_boundary_ = verdict.boundary;
+                ++acquisitions_;
+                if (!acq_quiet_)
+                    fprintf(stderr, "[acq] MSK signal found: carrier %+.0f Hz, lines %.0f dB over noise\n",
+                            verdict.carrier_hz, verdict.strength_db);
+            }
+        } else if (signal_present_ && ++windows_without_signal_ >= WINDOWS_TO_GIVE_UP) {
+            signal_present_ = false;
+            if (!acq_quiet_) fprintf(stderr, "[acq] signal gone\n");
+        }
+    }
+
+    // Demodulate a run of samples and pass the symbols to the frame logic.
+    template <class OnFrame>
+    void demodulate_and_frame(const sample_t* samples, size_t n, OnFrame&& on_frame, bool gate) {
         std::vector<double> soft, ted_vals;
         demod_.demodulate(samples, n, soft, &ted_vals);
 
         for (size_t i = 0; i < soft.size(); ++i) {
             if (gate) {
                 double ted = (i < ted_vals.size()) ? ted_vals[i] : 0.0;
-                bool sym_locked = sym_lock_.update(ted);
+                // Symbol lock is never taken without an MSK signal. One already
+                // held is kept through a fade while frames are flowing (the
+                // flywheel needs it), and given up if the receiver is back to
+                // HUNTING with no signal in sight.
+                const bool signal = !acquisition_ || signal_present_;
+                bool sym_locked = sym_lock_.update(ted, signal);
+                if (sym_locked && !signal && tracker_.get_state() == SyncState::HUNTING) {
+                    sym_lock_.drop("no MSK signal");
+                    demod_.restart_timing();
+                    sym_locked = false;
+                }
                 tracker_.set_symbol_lock(sym_locked);
                 demod_.set_tracking_enabled(sym_locked);
             }
@@ -1927,12 +2094,22 @@ public:
                         tracker_.force_reset();
                         tracker_.set_symbol_lock(false);
                         demod_.set_tracking_enabled(false);
+                        // What follows a postamble is the transmitter's carrier
+                        // until it keys down, not a signal. Start the detector's
+                        // window afresh so the end of the postamble cannot carry
+                        // a "signal" verdict over onto that carrier.
+                        signal_present_ = false;
+                        windows_without_signal_ = 0;
+                        acq_.restart();
+                        demod_.restart_timing();
                     }
                 }
             }
         }
         total_symbols_ += soft.size();
     }
+
+public:
 
     // Convenience: collect this block's completed frames into a vector instead of
     // supplying a callback.  Frames are returned after the whole block is
@@ -1945,11 +2122,29 @@ public:
     }
 
 private:
+    // Two detector windows (30 ms) with no lines: the signal has gone.
+    static constexpr int    WINDOWS_TO_GIVE_UP = 2;
+    // Restart the frequency tracker on the detector's estimate only if it is
+    // further than this from where the tracker already is.
+    static constexpr double RESEED_HZ = 60.0;
+
     MSKDemodulatorAFC  demod_;
     SyncTracker        tracker_;
     FrameDecoder       fdec_;
     SymbolLockDetector sym_lock_;
     size_t             total_symbols_ = 0;
+
+    DeBudaAcquisition  acq_;
+    bool               acquisition_ = true;
+    bool               acq_quiet_ = false;
+    bool               signal_present_ = false;
+    int                windows_without_signal_ = 0;
+    double             signal_hz_ = 0.0;
+    double             signal_boundary_ = 0.0;  // a symbol starts at samples == this (mod 40)
+    size_t             acquisitions_ = 0;
+    size_t             samples_seen_ = 0;       // new samples fed so far
+    size_t             repeated_samples_ = 0;   // samples at the front of the next block seen before
+    bool               started_ = false;        // first block has been seen
 };
 
 //------------------------------------------------------------------------------

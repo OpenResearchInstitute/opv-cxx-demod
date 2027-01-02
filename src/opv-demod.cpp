@@ -103,8 +103,10 @@ int main(int argc, char* argv[]) {
             fprintf(stderr, "  -a <bw>     AFC bandwidth (default: 0.001)\n");
             fprintf(stderr, "  -o <hz>     Initial frequency offset (streaming mode)\n");
             fprintf(stderr, "  -p <hz>     PLL bandwidth in Hz (default: 50, coherent only)\n");
-            fprintf(stderr, "  -A          Coherent streaming: turn OFF signal acquisition (the\n");
-            fprintf(stderr, "              receiver as it was before 21 Dec 2026; for comparison only)\n");
+            fprintf(stderr, "  -A          Streaming: turn OFF the MSK signal detector, for comparison only.\n");
+            fprintf(stderr, "              With -c: the coherent receiver as it was before 21 Dec 2026.\n");
+            fprintf(stderr, "              Without: the non-coherent receiver as it was before 1 Jan 2027,\n");
+            fprintf(stderr, "              which takes symbol lock on a bare carrier.\n");
             fprintf(stderr, "  -h          Help\n");
             return 0;
         }
@@ -223,6 +225,8 @@ int main(int argc, char* argv[]) {
         // One ChannelReceiver = one channel's full receive chain. A multi-channel
         // host design (dogu) holds many of these; the program drives exactly one.
         ChannelReceiver rx;
+        rx.set_acquisition(acquisition);
+        rx.set_acquisition_quiet(quiet);
 
         // Set initial offset if provided, otherwise start at 0
         if (have_init_offset) {
@@ -262,9 +266,13 @@ int main(int argc, char* argv[]) {
             if (chunk_buf.size() >= CHUNK_SAMPLES) {
                 total_samples += chunk_buf.size();
 
-                // On first chunk, estimate frequency offset
+                // On first chunk, estimate frequency offset. Only when the
+                // signal detector is off: on a live station the first chunk is
+                // noise, so this "estimate" is an arbitrary number up to the
+                // tracker's limit, and with the detector on the frequency is
+                // set from the detector when a signal actually appears.
                 if (first_chunk) {
-                    if (!have_init_offset) {
+                    if (!have_init_offset && !acquisition) {
                         double est_offset = rx.estimate_offset(chunk_buf.data(), chunk_buf.size());
                         rx.set_freq_offset(est_offset);
                         if (!quiet)
@@ -310,6 +318,9 @@ int main(int argc, char* argv[]) {
             fprintf(stderr, "Total: %.3f sec, %zu symbols\n", total_samples / SAMPLE_RATE, summary_symbols);
             fprintf(stderr, "Final state: %s, AFC: %.1f Hz\n",
                     state_name(rx.sync_state()), rx.get_freq_offset());
+            if (acquisition)
+                fprintf(stderr, "Acquisitions: %zu, last carrier offset %+.0f Hz\n",
+                        rx.acquisitions(), rx.carrier_offset());
             fprintf(stderr, "════════════════════════════════════════════════════════════════════\n");
         }
 
